@@ -45,6 +45,7 @@ import { createPlayerPanel } from './playerPanel.js';
 import { createAttackLaneTracker } from './attackLanes.js';
 import { createAttackChannelTracker } from './attackChannels.js';
 import { INTERCEPT, computeInterceptField } from './intercept.js';
+import { createInterceptGL } from './interceptGL.js';
 import { createTeamShapeTracker, teamShapeGeometry } from './teamShape.js';
 import { createMinimap } from './minimap.js';
 import { createHighlightTracker } from './highlights.js';
@@ -585,6 +586,8 @@ let interceptField = null;
 let lastInterceptCompute = -Infinity;
 let interceptAlpha = 0;
 let interceptHold = false;
+let interceptGL = null;
+let interceptGLTried = false;
 let networkPulse = null;
 
 const LAYER_LABELS = Object.freeze({
@@ -974,12 +977,21 @@ function drawOverlays(players, possessionTeam, setPieceActive, dt, ball) {
   // spaces never fight the pass network or the bodies. Blue and pink shares
   // are already blended per cell by the control model.
   if (effects.isVisible('intercept') && interceptField && interceptAlpha > 0.01) {
-    drawInterceptField(ctx, rect, interceptField, interceptAlpha, { toScreen, players });
+    if (!interceptGLTried) {
+      interceptGLTried = true;
+      interceptGL = createInterceptGL();
+    }
+    drawInterceptField(ctx, rect, interceptField, interceptAlpha, {
+      toScreen,
+      players,
+      ball,
+      gl: interceptGL,
+    });
   }
 
-  // Both convex hulls stay visible together: this layer compares the two
-  // team shapes rather than following possession. A rapid shrink while
-  // defending pulses that team's outline and area label.
+  // The defending hull is primary and the possession side ghosts behind it,
+  // so the compactness read stays on the block that matters. A rapid shrink
+  // while defending pulses that team's outline and area label.
   if (effects.isVisible('teamShape') && shapeState.length > 0) {
     drawTeamShapes(ctx, toScreen, shapeState, 1);
   }

@@ -18,7 +18,7 @@ import { PITCH, ROLE, arrivalTime, clamp01 } from './analysis.js';
 import { smoothstep } from './easing.js';
 
 export const INTERCEPT = Object.freeze({
-  cell: 2.0, // grid resolution, metres
+  cell: 1.25, // grid resolution, metres
   decel: 2.4, // rolling friction on the loose ball, m/s²
   maxSpeed: 8.2, // outfield sprint cap, m/s
   accel: 6.0, // outfield acceleration, m/s²
@@ -28,7 +28,7 @@ export const INTERCEPT = Object.freeze({
   idleBallSpeed: 1.0, // below this the ball is treated as stationary
   horizon: 2.6, // seconds of ball-arrival relevance
   reach: 4.2, // seconds of player-arrival relevance
-  controlTau: 0.55, // seconds of arrival margin for a full colour flip
+  controlTau: 0.45, // seconds of arrival margin for a full colour flip
   looseMinSpeed: 0.8, // m/s
   looseMaxSpeed: 12.0, // m/s
   looseMinDistance: 1.6, // metres from the nearest body
@@ -36,6 +36,7 @@ export const INTERCEPT = Object.freeze({
   pressRadius: 18.0, // metres from the ball for a pressing outfielder
   pressMinPlayers: 3,
   ambient: 0.34, // quiet manual wash when the layer is enabled
+  boundaryMin: 0.1, // smoothed cell strength below which the contour is hidden
   fadeTau: 0.45, // seconds to fade in on a trigger
   fadeOutTau: 0.9,
 });
@@ -192,6 +193,92 @@ export function interceptTrigger(players, ball, ballVx, ballVy, options = {}) {
 }
 
 /**
+ * Zero-contour between the two control shares (home − away = 0), traced with
+ * marching squares on the cell centres. The soft raster carries the shading;
+ * this one-pixel line gives the contested boundary a crisp edge so the layer
+ * reads as an analytical surface instead of a blur.
+ */
+export function interceptBoundarySegments(field, options = {}) {
+  if (!field || !(field.cols > 1) || !(field.rows > 1)) return [];
+  const { cols, rows, cellW, cellH, home, away } = field;
+  const minStrength = Number.isFinite(options.minStrength)
+    ? options.minStrength
+    : INTERCEPT.boundaryMin;
+  const segments = [];
+  const worldX = (gx, t) => -PITCH.halfLength + (gx + t + 0.5) * cellW;
+  const worldY = (gy, t) => -PITCH.halfWidth + (gy + t + 0.5) * cellH;
+  // A raw min-time Voronoi boundary is jagged at cell scale. A 5×5 box blur
+  // turns it into the broad, legible control line without moving its meaning.
+  const fieldValue = new Float32Array(cols * rows);
+  const fieldTotal = new Float32Array(cols * rows);
+  for (let gy = 0; gy < rows; gy++) {
+    const y0 = Math.max(0, gy - 2);
+    const y1 = Math.min(rows - 1, gy + 2);
+    for (let gx = 0; gx < cols; gx++) {
+      const x0 = Math.max(0, gx - 2);
+      const x1 = Math.min(cols - 1, gx + 2);
+      let sumValue = 0;
+      let sumTotal = 0;
+      let count = 0;
+      for (let yy = y0; yy <= y1; yy++) {
+        for (let xx = x0; xx <= x1; xx++) {
+          const i = yy * cols + xx;
+          sumValue += home[i] - away[i];
+          sumTotal += home[i] + away[i];
+          count++;
+        }
+      }
+      const i = gy * cols + gx;
+      fieldValue[i] = sumValue / count;
+      fieldTotal[i] = sumTotal / count;
+    }
+  }
+  const value = (i) => fieldValue[i];
+  const total = (i) => fieldTotal[i];
+
+  const crossings = [];
+  for (let gy = 0; gy < rows - 1; gy++) {
+    for (let gx = 0; gx < cols - 1; gx++) {
+      const i00 = gy * cols + gx;
+      const i10 = i00 + 1;
+      const i01 = i00 + cols;
+      const i11 = i01 + 1;
+      if (Math.max(total(i00), total(i10), total(i01), total(i11)) < minStrength) continue;
+      const v00 = value(i00);
+      const v10 = value(i10);
+      const v11 = value(i11);
+      const v01 = value(i01);
+      crossings.length = 0;
+      // top, right, bottom, left, in winding order
+      if ((v00 <= 0) !== (v10 <= 0)) {
+        const t = v00 / (v00 - v10);
+        crossings.push([worldX(gx, t), worldY(gy, 0)]);
+      }
+      if ((v10 <= 0) !== (v11 <= 0)) {
+        const t = v10 / (v10 - v11);
+        crossings.push([worldX(gx, 1), worldY(gy, t)]);
+      }
+      if ((v01 <= 0) !== (v11 <= 0)) {
+        const t = v01 / (v01 - v11);
+        crossings.push([worldX(gx, t), worldY(gy, 1)]);
+      }
+      if ((v00 <= 0) !== (v01 <= 0)) {
+        const t = v00 / (v00 - v01);
+        crossings.push([worldX(gx, 0), worldY(gy, t)]);
+      }
+      if (crossings.length === 2) {
+        segments.push([crossings[0][0], crossings[0][1], crossings[1][0], crossings[1][1]]);
+      } else if (crossings.length === 4) {
+        // Saddle: pair adjacent edges. Either pairing is a valid local choice.
+        segments.push([crossings[0][0], crossings[0][1], crossings[1][0], crossings[1][1]]);
+        segments.push([crossings[2][0], crossings[2][1], crossings[3][0], crossings[3][1]]);
+      }
+    }
+  }
+  return segments;
+}
+
+/**
  * Build one control frame.
  *
  * @param {Array<{x:number,y:number,vx?:number,vy?:number,team:number,shirt:number,role?:number}>} players
@@ -219,6 +306,7 @@ export function computeInterceptField(players, ball, ballVel = {}, options = {})
     press: 0,
     trigger: 0,
     triggerReason: 'idle',
+    boundary: [],
   };
   if (!ball || usable.length === 0) return empty;
 
@@ -257,6 +345,45 @@ export function computeInterceptField(players, ball, ballVel = {}, options = {})
   const reachTau = INTERCEPT.reach;
   const controlTau = INTERCEPT.controlTau;
 
+  // The grid samples every body; strip the per-cell validation into a small
+  // precomputed record and inline the stop-to-stop model. This keeps the 1.25 m
+  // surface at 10 Hz without the generic helper's input checks on every cell.
+  const maxSpeed = INTERCEPT.maxSpeed;
+  const accel = INTERCEPT.accel;
+  const reaction = INTERCEPT.reaction;
+  const turnPenalty = INTERCEPT.turnPenalty;
+  const dAccel = (maxSpeed * maxSpeed) / (2 * accel);
+  const bodies = usable
+    .filter((p) => p.team === 0 || p.team === 1)
+    .map((p) => ({
+      x: p.x,
+      y: p.y,
+      team: p.team,
+      vx: Number.isFinite(p.vx) ? p.vx : 0,
+      vy: Number.isFinite(p.vy) ? p.vy : 0,
+    }))
+    .map((b) => ({ ...b, speed: Math.sqrt(b.vx * b.vx + b.vy * b.vy) }))
+    .sort((a, b) => {
+      const da = (a.x - ball.x) ** 2 + (a.y - ball.y) ** 2;
+      const db = (b.x - ball.x) ** 2 + (b.y - ball.y) ** 2;
+      return da - db;
+    });
+
+  const sprintTime = (dist) => (dist <= 2 * dAccel
+    ? 2 * Math.sqrt(dist / accel)
+    : (2 * maxSpeed) / accel + (dist - 2 * dAccel) / maxSpeed);
+
+  const bodyArrival = (b, dx, dy, dist) => {
+    if (dist < 1e-3) return 0;
+    if (b.speed < 0.25) return sprintTime(dist);
+    const toward = (b.vx * dx + b.vy * dy) / (b.speed * dist);
+    const lead = b.speed * reaction * Math.max(0, toward);
+    const turn = toward < 0.15
+      ? turnPenalty * (1 - clamp01((toward + 1) / 1.15))
+      : 0;
+    return sprintTime(Math.max(0, dist - lead)) + turn;
+  };
+
   for (let gy = 0; gy < rows; gy++) {
     const y = -PITCH.halfWidth + (gy + 0.5) * cellH;
     for (let gx = 0; gx < cols; gx++) {
@@ -266,11 +393,17 @@ export function computeInterceptField(players, ball, ballVel = {}, options = {})
 
       let homeT = Infinity;
       let awayT = Infinity;
-      for (const p of usable) {
-        const t = playerArrivalTime(p, { x, y });
-        if (p.team === 0) {
+      for (const b of bodies) {
+        const dx = x - b.x;
+        const dy = y - b.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        // A body this far away cannot beat the time already on the board.
+        const best = b.team === 0 ? homeT : awayT;
+        if (Number.isFinite(best) && dist > best * maxSpeed + 3) continue;
+        const t = bodyArrival(b, dx, dy, dist);
+        if (b.team === 0) {
           if (t < homeT) homeT = t;
-        } else if (p.team === 1 && t < awayT) {
+        } else if (t < awayT) {
           awayT = t;
         }
       }
@@ -283,10 +416,10 @@ export function computeInterceptField(players, ball, ballVel = {}, options = {})
       const certainty = 1 - Math.exp(-Math.abs(margin) / controlTau);
       const beatsBall = clamp01((tBall - nearestT) / 2);
       const strength = Math.pow(clamp01(
-        urgency * reach * (0.2 + 0.8 * certainty) * (0.72 + 0.28 * beatsBall),
+        urgency * reach * (0.36 + 0.64 * certainty) * (0.72 + 0.28 * beatsBall),
       ), 0.72);
       if (strength < 0.008) continue;
-      const control = 0.5 + 0.5 * Math.tanh(margin / 0.7);
+      const control = 0.5 + 0.5 * Math.tanh(margin / 0.55);
       const i = gy * cols + gx;
       home[i] = strength * control;
       away[i] = strength * (1 - control);
@@ -294,7 +427,7 @@ export function computeInterceptField(players, ball, ballVel = {}, options = {})
   }
 
   const leader = Math.abs(gap) < 0.12 ? -1 : gap > 0 ? 0 : 1;
-  return {
+  const field = {
     cols,
     rows,
     cellW,
@@ -311,5 +444,8 @@ export function computeInterceptField(players, ball, ballVel = {}, options = {})
     press: trigger.press,
     trigger: trigger.trigger,
     triggerReason: trigger.reason,
+    boundary: [],
   };
+  field.boundary = interceptBoundarySegments(field);
+  return field;
 }

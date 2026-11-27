@@ -55,6 +55,8 @@ test('a rapid shrink while defending pulses the shape', () => {
   });
   const shrinking = out.find((s) => s.team === 0);
   assert.ok(shrinking.defending);
+  assert.equal(shrinking.emphasis, 1);
+  assert.ok(out.find((s) => s.team === 1).emphasis < 0.5);
   assert.ok(shrinking.shrink > TEAM_SHAPE.shrinkRatio);
   assert.ok(shrinking.pulse > 0.1, `expected pulse, got ${shrinking.pulse}`);
 });
@@ -71,6 +73,8 @@ test('the same shrink while attacking stays quiet', () => {
     possessionTeam: 0,
   });
   assert.equal(out.find((s) => s.team === 0).pulse, 0);
+  assert.ok(out.find((s) => s.team === 0).emphasis < 0.5);
+  assert.equal(out.find((s) => s.team === 1).emphasis, 1);
 });
 
 test('the pulse decays and reset clears the history', () => {

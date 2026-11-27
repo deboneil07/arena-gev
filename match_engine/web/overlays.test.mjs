@@ -614,3 +614,22 @@ test('team shapes fill and stroke with blue/pink gradients and area labels', () 
   assert.ok(stops.some(([, , color]) => color.includes('200,97,209')), 'away pink stop');
   assert.ok(calls.some(([n]) => n === 'stroke'));
 });
+
+test('the attacking hull ghosts behind the defending block', () => {
+  const { ctx, calls } = makeCtx();
+  const players = [
+    ...shapeSide(0, -10, 18, 9),
+    ...shapeSide(1, 20, 16, 8),
+  ];
+  const shapes = [
+    { ...teamShapeGeometry(players, 0), emphasis: 1 },
+    { ...teamShapeGeometry(players, 1), emphasis: 0.32 },
+  ];
+  drawTeamShapes(ctx, toScreen, shapes, 1);
+  const alphaOf = (rgb) => calls
+    .filter(([n, , color]) => n === 'addColorStop' && String(color).includes(rgb))
+    .map(([, , color]) => Number(String(color).match(/,([\d.]+)\)$/)?.[1] ?? 0));
+  const homeMax = Math.max(...alphaOf('82,180,245'));
+  const awayMax = Math.max(...alphaOf('200,97,209'));
+  assert.ok(homeMax > awayMax * 2, `defender ${homeMax} must dominate ghost ${awayMax}`);
+});

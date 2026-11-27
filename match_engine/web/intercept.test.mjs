@@ -6,6 +6,7 @@ import {
   INTERCEPT,
   ballArrivalTime,
   computeInterceptField,
+  interceptBoundarySegments,
   interceptTrigger,
   playerArrivalTime,
 } from './intercept.js';
@@ -88,4 +89,28 @@ test('three pushed-up pressers around the ball trigger a high press', () => {
   assert.equal(press.reason, 'press');
   assert.ok(press.press > 0.3);
   assert.ok(press.trigger >= press.press);
+});
+
+test('the control boundary traces the contested line and respects the strength floor', () => {
+  const players = [
+    player(10, 0, 0, 2),
+    player(-10, 0, 1, 3),
+  ];
+  const field = computeInterceptField(players, { x: 0, y: 0 }, { vx: 3, vy: 0 }, {
+    possessionTeam: -1,
+  });
+  assert.ok(field.boundary.length > 0, 'a contested pitch has a boundary');
+  let minX = Infinity;
+  let maxX = -Infinity;
+  for (const [x0, , x1] of field.boundary) {
+    minX = Math.min(minX, x0, x1);
+    maxX = Math.max(maxX, x0, x1);
+  }
+  assert.ok(minX > -PITCH.halfLength && maxX < PITCH.halfLength);
+  assert.equal(interceptBoundarySegments(field, { minStrength: 10 }).length, 0);
+});
+
+test('the WebGL surface declines cleanly without a DOM', async () => {
+  const { createInterceptGL } = await import('./interceptGL.js');
+  assert.equal(createInterceptGL(), null);
 });

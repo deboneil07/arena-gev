@@ -385,38 +385,86 @@ function ensureInterceptCanvas(cols, rows) {
  */
 export function drawInterceptField(ctx, rect, field, alpha = 1, options = {}) {
   if (!field || !(field.cols > 0) || !(field.rows > 0) || alpha <= 0.01) return;
-  ensureInterceptCanvas(field.cols, field.rows);
-  if (INTERCEPT_CACHE.field !== field) {
-    INTERCEPT_CACHE.field = field;
-    const image = INTERCEPT_CACHE.ctx.createImageData(field.cols, field.rows);
-    const data = image.data;
-    const { home, away } = field;
-    for (let i = 0; i < home.length; i++) {
-      const h = home[i];
-      const a = away[i];
-      const total = h + a;
-      if (total <= 0.008) continue;
-      const share = a / total;
-      const glow = Math.pow(total, 0.62);
-      const lift = 0.24 * Math.min(1, total * 1.15);
-      const r = HOME_BLUE[0] + (AWAY_PINK[0] - HOME_BLUE[0]) * share;
-      const g = HOME_BLUE[1] + (AWAY_PINK[1] - HOME_BLUE[1]) * share;
-      const b = HOME_BLUE[2] + (AWAY_PINK[2] - HOME_BLUE[2]) * share;
-      const o = i * 4;
-      data[o] = r + (255 - r) * lift;
-      data[o + 1] = g + (255 - g) * lift;
-      data[o + 2] = b + (255 - b) * lift;
-      data[o + 3] = 255 * Math.min(0.95, glow);
+  const glImage = options.gl
+    ? options.gl.render(field, options.players, options.ball, rect.w, rect.h)
+    : null;
+  if (glImage) {
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.globalCompositeOperation = 'screen';
+    ctx.globalAlpha = Math.min(0.95, alpha);
+    ctx.drawImage(glImage, rect.x, rect.y, rect.w, rect.h);
+    ctx.restore();
+  } else {
+    ensureInterceptCanvas(field.cols, field.rows);
+    if (INTERCEPT_CACHE.field !== field) {
+      INTERCEPT_CACHE.field = field;
+      const image = INTERCEPT_CACHE.ctx.createImageData(field.cols, field.rows);
+      const data = image.data;
+      const { home, away } = field;
+      for (let i = 0; i < home.length; i++) {
+        const h = home[i];
+        const a = away[i];
+        const total = h + a;
+        if (total <= 0.012) continue;
+        const share = a / total;
+        // Trim the weakest haze and lift the meaningful mid-tones; the contour
+        // below supplies the crisp edge that bilinear upscaling cannot.
+        const glow = Math.pow(Math.min(1, (total - 0.012) / 0.75), 0.65);
+        if (glow <= 0.004) continue;
+        const lift = 0.2 * Math.min(1, total * 1.15);
+        const r = HOME_BLUE[0] + (AWAY_PINK[0] - HOME_BLUE[0]) * share;
+        const g = HOME_BLUE[1] + (AWAY_PINK[1] - HOME_BLUE[1]) * share;
+        const b = HOME_BLUE[2] + (AWAY_PINK[2] - HOME_BLUE[2]) * share;
+        const o = i * 4;
+        data[o] = r + (255 - r) * lift;
+        data[o + 1] = g + (255 - g) * lift;
+        data[o + 2] = b + (255 - b) * lift;
+        data[o + 3] = 255 * Math.min(0.95, glow);
+      }
+      INTERCEPT_CACHE.ctx.putImageData(image, 0, 0);
     }
-    INTERCEPT_CACHE.ctx.putImageData(image, 0, 0);
-  }
 
-  ctx.save();
-  ctx.imageSmoothingEnabled = true;
-  ctx.globalCompositeOperation = 'screen';
-  ctx.globalAlpha = Math.min(0.9, alpha);
-  ctx.drawImage(INTERCEPT_CACHE.canvas, rect.x, rect.y, rect.w, rect.h);
-  ctx.restore();
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.globalCompositeOperation = 'screen';
+    ctx.globalAlpha = Math.min(0.9, alpha);
+    ctx.drawImage(INTERCEPT_CACHE.canvas, rect.x, rect.y, rect.w, rect.h);
+    ctx.restore();
+
+    // Canvas fallback only: the smoothed control contour. WebGL draws a
+    // full-resolution seam instead, so this path stays for no-WebGL browsers.
+    if (field.boundary?.length && options.boundary !== false) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(rect.x, rect.y, rect.w, rect.h);
+      ctx.clip();
+      const trace = () => {
+        ctx.beginPath();
+        for (const [x0, y0, x1, y1] of field.boundary) {
+          const a = toScreen0(x0, y0);
+          const b = toScreen0(x1, y1);
+          ctx.moveTo(a[0], a[1]);
+          ctx.lineTo(b[0], b[1]);
+        }
+      };
+      const toScreen0 = options.toScreen ?? ((x, y) => [
+        rect.x + ((x + PITCH.halfLength) / (PITCH.halfLength * 2)) * rect.w,
+        rect.y + ((PITCH.halfWidth - y) / (PITCH.halfWidth * 2)) * rect.h,
+      ]);
+      trace();
+      ctx.strokeStyle = `rgba(23,20,55,${(0.22 * alpha).toFixed(3)})`;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      trace();
+      ctx.strokeStyle = `rgba(245,245,255,${(0.4 * alpha).toFixed(3)})`;
+      ctx.lineWidth = 0.75;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
 
   // Arrival tags only during the heavy phase; at the quiet manual wash they
   // would be noise on top of every other label.
@@ -472,11 +520,16 @@ function traceShapePath(ctx, points) {
  */
 export function drawTeamShapes(ctx, toScreen, shapes, alpha = 1) {
   if (!shapes?.length || alpha <= 0.01) return;
-  for (const shape of shapes) {
+  // Ghost the attacking side underneath; the defending block renders last.
+  const ordered = shapes.slice().sort((a, b) => (a.emphasis ?? 1) - (b.emphasis ?? 1));
+  for (const shape of ordered) {
     if (!shape || !shape.points || shape.points.length < 3) continue;
     const pts = shape.points.map((p) => toScreen(p.x, p.y));
     if (!traceShapePath(ctx, pts)) continue;
     const team = shape.team === 1 ? 1 : 0;
+    const emphasis = Math.min(1, Math.max(0, shape.emphasis ?? 1));
+    const shapeAlpha = alpha * emphasis;
+    if (shapeAlpha <= 0.01) continue;
     const rgb = TEAM_RGB[team === 1 ? 'away' : 'home'];
     const light = SHAPE_LIGHT[team === 1 ? 'away' : 'home'];
     const rgbCss = rgb.join(',');
@@ -499,8 +552,8 @@ export function drawTeamShapes(ctx, toScreen, shapes, alpha = 1) {
 
     // Radial fill: hottest at the centroid and transparent at the outline.
     const fill = ctx.createRadialGradient(cx, cy, Math.min(10, radius * 0.15), cx, cy, radius);
-    fill.addColorStop(0, `rgba(${rgbCss},${((0.16 + 0.14 * pulse) * alpha).toFixed(3)})`);
-    fill.addColorStop(0.62, `rgba(${rgbCss},${((0.075 + 0.055 * pulse) * alpha).toFixed(3)})`);
+    fill.addColorStop(0, `rgba(${rgbCss},${((0.16 + 0.14 * pulse) * shapeAlpha).toFixed(3)})`);
+    fill.addColorStop(0.62, `rgba(${rgbCss},${((0.075 + 0.055 * pulse) * shapeAlpha).toFixed(3)})`);
     fill.addColorStop(1, `rgba(${rgbCss},0)`);
     ctx.save();
     ctx.fillStyle = fill;
@@ -509,30 +562,30 @@ export function drawTeamShapes(ctx, toScreen, shapes, alpha = 1) {
     // Linear outline ramp across the shape: saturated at the deep edge,
     // lighter at the leading edge. Named colours stay in the blue/pink family.
     const line = ctx.createLinearGradient(minX, maxY, maxX, minY);
-    line.addColorStop(0, `rgba(${rgbCss},${((0.82 + 0.16 * pulse) * alpha).toFixed(3)})`);
-    line.addColorStop(1, `rgba(${light.join(',')},${((0.38 + 0.22 * pulse) * alpha).toFixed(3)})`);
+    line.addColorStop(0, `rgba(${rgbCss},${((0.82 + 0.16 * pulse) * shapeAlpha).toFixed(3)})`);
+    line.addColorStop(1, `rgba(${light.join(',')},${((0.38 + 0.22 * pulse) * shapeAlpha).toFixed(3)})`);
     ctx.strokeStyle = line;
     ctx.lineWidth = 1.6 + pulse * 2.2;
     ctx.stroke();
 
     if (pulse > 0.02) {
-      ctx.strokeStyle = `rgba(${rgbCss},${(0.16 * pulse * alpha).toFixed(3)})`;
+      ctx.strokeStyle = `rgba(${rgbCss},${(0.16 * pulse * shapeAlpha).toFixed(3)})`;
       ctx.lineWidth = 6 + pulse * 5;
       ctx.stroke();
-      ctx.strokeStyle = `rgba(255,255,255,${(0.18 * pulse * alpha).toFixed(3)})`;
+      ctx.strokeStyle = `rgba(255,255,255,${(0.18 * pulse * shapeAlpha).toFixed(3)})`;
       ctx.lineWidth = 1;
       ctx.stroke();
     }
 
-    if (alpha > 0.2 && shape.area >= 1) {
+    if (shapeAlpha > 0.16 && shape.area >= 1) {
       const text = `${Math.round(shape.area)} m²`;
       ctx.font = '700 10px ui-sans-serif, Manrope, system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.lineWidth = 3;
-      ctx.strokeStyle = 'rgba(23,20,55,0.85)';
+      ctx.strokeStyle = `rgba(23,20,55,${(0.85 * Math.min(1, shapeAlpha * 1.4)).toFixed(3)})`;
       ctx.strokeText(text, cx, cy);
-      ctx.fillStyle = `rgba(${rgbCss},${(0.9 * alpha).toFixed(3)})`;
+      ctx.fillStyle = `rgba(${rgbCss},${(0.9 * shapeAlpha).toFixed(3)})`;
       ctx.fillText(text, cx, cy);
     }
     ctx.restore();

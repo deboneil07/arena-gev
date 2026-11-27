@@ -162,6 +162,10 @@ export function createTeamShapeTracker(options = {}) {
       const pulse = clamp01(st.pulse * beat);
 
       if (g) {
+        // The defending block is the layer's subject. The side in possession
+        // stays as a faint shape so the two blocks can be related, but it
+        // never competes with the compactness read or the shrink pulse.
+        const emphasis = defending ? 1 : possession === 0 || possession === 1 ? 0.32 : 0.55;
         result.push({
           team,
           points: g.points,
@@ -171,6 +175,7 @@ export function createTeamShapeTracker(options = {}) {
           pulse,
           shrink: st.shrink,
           defending,
+          emphasis,
         });
       }
     }
