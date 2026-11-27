@@ -66,10 +66,15 @@ float ballArrival(vec2 target) {
   float along = dot(d, u);
   float lateral = abs(dot(d, vec2(-u.y, u.x)));
   float stopDist = (speed * speed) / 4.8;
-  if (along < -1.0 || along > stopDist + 1.0) return dist / 5.0;
-  float under = max(speed * speed - 4.8 * max(along, 0.0), 0.0);
+  // Continuous reachability: rolling time along the segment, then pseudo-pace
+  // past the stop point or behind the ball. A cutoff here drew a hard edge
+  // ahead of slow loose balls.
+  float travel = min(max(along, 0.0), stopDist);
+  float under = max(speed * speed - 4.8 * travel, 0.0);
   float t = (speed - sqrt(under)) / 2.4;
-  return t + lateral / (speed * 0.9 + 6.0);
+  float beyond = max(along - stopDist, 0.0);
+  float behind = max(-along, 0.0);
+  return t + (beyond + behind) / 5.0 + lateral / (speed * 0.9 + 6.0);
 }
 
 void main() {
@@ -96,7 +101,7 @@ void main() {
   float certainty = 1.0 - exp(-abs(margin) / 0.45);
   float beatsBall = clamp((ballT - nearest) / 2.0, 0.0, 1.0);
   float strength = pow(clamp(
-    urgency * reach * (0.36 + 0.64 * certainty) * (0.72 + 0.28 * beatsBall),
+    urgency * reach * (0.7 + 0.3 * certainty) * (0.72 + 0.28 * beatsBall),
     0.0, 1.0
   ), 0.72);
 
@@ -104,16 +109,9 @@ void main() {
   vec3 blue = vec3(0.321569, 0.705882, 0.960784);
   vec3 pink = vec3(0.784314, 0.380392, 0.819608);
   vec3 color = mix(pink, blue, homeShare);
-  color = mix(color, vec3(1.0), 0.18 * min(1.0, strength * 1.15));
+  color = mix(color, vec3(1.0), 0.1 * min(1.0, strength * 1.15));
 
   float alpha = 0.95 * pow(clamp((strength - 0.012) / 0.75, 0.0, 1.0), 0.65);
-
-  // Full-resolution contested seam: a narrow white line where the two
-  // arrival clocks meet, only inside the meaningful part of the surface.
-  float seam = (1.0 - smoothstep(0.0, 0.2, abs(margin)))
-    * smoothstep(0.1, 0.32, strength);
-  color = mix(color, vec3(0.96, 0.96, 1.0), seam * 0.35);
-  alpha = max(alpha, seam * 0.28);
 
   gl_FragColor = vec4(color * alpha, alpha);
 }
@@ -147,6 +145,11 @@ export function createInterceptGL() {
     return null;
   }
   if (!gl) return null;
+  let lost = false;
+  canvas.addEventListener('webglcontextlost', (ev) => {
+    ev.preventDefault();
+    lost = true;
+  });
 
   let program;
   try {
@@ -195,6 +198,7 @@ export function createInterceptGL() {
   let lastH = 0;
 
   function render(field, players, ball, width, height) {
+    if (lost) return null;
     if (!field || !players?.length || !ball || width < 1 || height < 1) return null;
     const w = Math.max(1, Math.round(width));
     const h = Math.max(1, Math.round(height));
@@ -249,5 +253,5 @@ export function createInterceptGL() {
     return snapshot;
   }
 
-  return { render, canvas: () => canvas };
+  return { render, isLost: () => lost, canvas: () => canvas };
 }

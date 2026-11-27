@@ -114,3 +114,37 @@ test('the WebGL surface declines cleanly without a DOM', async () => {
   const { createInterceptGL } = await import('./interceptGL.js');
   assert.equal(createInterceptGL(), null);
 });
+
+test('ball arrival stays continuous past the rolling stop point', () => {
+  const ball = { x: 0, y: 0 };
+  const stop = (3 * 3) / (2 * INTERCEPT.decel);
+  // Micro-check: no cliff exactly at the stop (the old cutoff jumped ~1 s).
+  const inner = ballArrivalTime(ball, 3, 0, { x: stop - 0.001, y: 0 });
+  const outer = ballArrivalTime(ball, 3, 0, { x: stop + 0.001, y: 0 });
+  assert.ok(Math.abs(outer - inner) < 0.05, `cliff ${inner} → ${outer}`);
+  // The reachability estimate keeps growing past the stop, never snapping back.
+  const atStop = ballArrivalTime(ball, 3, 0, { x: stop, y: 0 });
+  const pastStop = ballArrivalTime(ball, 3, 0, { x: stop + 1.1, y: 0 });
+  assert.ok(pastStop > atStop && pastStop - atStop < 0.3);
+  // Same behind the ball: no step where the segment used to end.
+  const backInner = ballArrivalTime(ball, 3, 0, { x: -0.995, y: 0 });
+  const backOuter = ballArrivalTime(ball, 3, 0, { x: -1.005, y: 0 });
+  assert.ok(Math.abs(backOuter - backInner) < 0.05);
+});
+
+test('grid:false returns the summary without the raster', () => {
+  const players = [
+    ...squad(0, [-9, -5, 5, 9]),
+    ...squad(1, [12, 16, 20, 24]),
+  ];
+  const field = computeInterceptField(players, { x: 0, y: 0 }, { vx: 3, vy: 1 }, {
+    possessionTeam: -1,
+    grid: false,
+  });
+  assert.equal(field.home.length, 0);
+  assert.equal(field.away.length, 0);
+  assert.equal(field.boundary.length, 0);
+  assert.ok(Number.isFinite(field.homeTime));
+  assert.ok(field.interceptors.length > 0);
+  assert.ok(field.trigger > 0.5);
+});

@@ -90,6 +90,12 @@ export function playerArrivalTime(player, target, options = {}) {
  * field still has a soft edge either side of the exact heading. A stationary
  * ball uses a pseudo-pace instead of infinity so a loose ball at rest still
  * produces a local control picture.
+ *
+ * The reachability estimate is continuous across the whole pitch: rolling
+ * time along the projected segment, then pseudo-pace for the distance past
+ * the stop point or behind the ball. A branchy version that switched to
+ * `dist / pace` beyond the segment drew a hard bright edge ahead of slow
+ * loose balls, so do not reintroduce a cutoff here.
  */
 export function ballArrivalTime(ball, ballVx, ballVy, target, options = {}) {
   if (!ball || !target) return Infinity;
@@ -102,9 +108,10 @@ export function ballArrivalTime(ball, ballVx, ballVy, target, options = {}) {
   const vx = Number.isFinite(ballVx) ? ballVx : 0;
   const vy = Number.isFinite(ballVy) ? ballVy : 0;
   const speed = Math.hypot(vx, vy);
+  const pace = INTERCEPT.staticBallPace;
   const decel = Number.isFinite(options.decel) ? options.decel : INTERCEPT.decel;
   if (speed < INTERCEPT.idleBallSpeed) {
-    return dist / INTERCEPT.staticBallPace;
+    return dist / pace;
   }
 
   const ux = vx / speed;
@@ -112,17 +119,13 @@ export function ballArrivalTime(ball, ballVx, ballVy, target, options = {}) {
   const along = dx * ux + dy * uy;
   const lateral = Math.abs(dx * uy - dy * ux);
   const stopDist = (speed * speed) / (2 * decel);
-  if (along < -1 || along > stopDist + 1) {
-    // Outside the rolling segment the ball will not get there on its own,
-    // but the control field still needs a decaying reachability estimate.
-    return dist / INTERCEPT.staticBallPace;
-  }
-
-  const d = Math.max(0, along);
-  const under = Math.max(0, speed * speed - 2 * decel * d);
+  const travel = Math.min(Math.max(0, along), stopDist);
+  const under = Math.max(0, speed * speed - 2 * decel * travel);
   const t = (speed - Math.sqrt(under)) / decel;
+  const beyond = Math.max(0, along - stopDist);
+  const behind = Math.max(0, -along);
   // Off-heading cells are reachable, but a ball will not cross them as cleanly.
-  return t + lateral / (speed * 0.9 + 6);
+  return t + (beyond + behind) / pace + lateral / (speed * 0.9 + 6);
 }
 
 /** Nearest body to the ball, or Infinity when the pitch is empty. */
@@ -284,7 +287,11 @@ export function interceptBoundarySegments(field, options = {}) {
  * @param {Array<{x:number,y:number,vx?:number,vy?:number,team:number,shirt:number,role?:number}>} players
  * @param {{x:number,y:number}} ball
  * @param {{vx?:number,vy?:number}} ballVel
- * @param {{possessionTeam?:number,setPiece?:boolean}} options
+ * @param {{possessionTeam?:number,setPiece?:boolean,grid?:boolean}} options
+ *   `grid: false` skips the raster and the contour and returns the summary
+ *   only — the trigger, team times and interceptor tags. The app uses that
+ *   whenever the WebGL surface is active, because the shader evaluates the
+ *   arrival model per pixel itself.
  */
 export function computeInterceptField(players, ball, ballVel = {}, options = {}) {
   const usable = (players ?? []).filter((p) =>
@@ -309,15 +316,15 @@ export function computeInterceptField(players, ball, ballVel = {}, options = {})
     boundary: [],
   };
   if (!ball || usable.length === 0) return empty;
-
   const vx = Number.isFinite(ballVel.vx) ? ballVel.vx : 0;
   const vy = Number.isFinite(ballVel.vy) ? ballVel.vy : 0;
+  const wantGrid = options.grid !== false;
   const cols = Math.max(1, Math.ceil((PITCH.halfLength * 2) / INTERCEPT.cell));
   const rows = Math.max(1, Math.ceil((PITCH.halfWidth * 2) / INTERCEPT.cell));
   const cellW = (PITCH.halfLength * 2) / cols;
   const cellH = (PITCH.halfWidth * 2) / rows;
-  const home = new Float32Array(cols * rows);
-  const away = new Float32Array(cols * rows);
+  const home = wantGrid ? new Float32Array(cols * rows) : new Float32Array(0);
+  const away = wantGrid ? new Float32Array(cols * rows) : new Float32Array(0);
 
   const teamTimes = [[], []];
   for (const p of usable) {
@@ -341,6 +348,30 @@ export function computeInterceptField(players, ball, ballVel = {}, options = {})
   interceptors.sort((a, b) => a.time - b.time);
 
   const trigger = interceptTrigger(usable, ball, vx, vy, options);
+
+  const leader = Math.abs(gap) < 0.12 ? -1 : gap > 0 ? 0 : 1;
+  const field = {
+    cols,
+    rows,
+    cellW,
+    cellH,
+    home,
+    away,
+    loose: trigger.loose,
+    press: trigger.press,
+    trigger: trigger.trigger,
+    triggerReason: trigger.reason,
+    homeTime,
+    awayTime,
+    gap,
+    leader,
+    ballSpeed: Math.hypot(vx, vy),
+    interceptors,
+    boundary: [],
+  };
+  // The WebGL surface evaluates the arrival model per pixel itself, so when
+  // it is active the CPU scores only this summary and skips the whole grid.
+  if (!wantGrid) return field;
   const horizon = INTERCEPT.horizon;
   const reachTau = INTERCEPT.reach;
   const controlTau = INTERCEPT.controlTau;
@@ -416,7 +447,7 @@ export function computeInterceptField(players, ball, ballVel = {}, options = {})
       const certainty = 1 - Math.exp(-Math.abs(margin) / controlTau);
       const beatsBall = clamp01((tBall - nearestT) / 2);
       const strength = Math.pow(clamp01(
-        urgency * reach * (0.36 + 0.64 * certainty) * (0.72 + 0.28 * beatsBall),
+        urgency * reach * (0.7 + 0.3 * certainty) * (0.72 + 0.28 * beatsBall),
       ), 0.72);
       if (strength < 0.008) continue;
       const control = 0.5 + 0.5 * Math.tanh(margin / 0.55);
@@ -426,26 +457,6 @@ export function computeInterceptField(players, ball, ballVel = {}, options = {})
     }
   }
 
-  const leader = Math.abs(gap) < 0.12 ? -1 : gap > 0 ? 0 : 1;
-  const field = {
-    cols,
-    rows,
-    cellW,
-    cellH,
-    home,
-    away,
-    homeTime,
-    awayTime,
-    gap,
-    leader,
-    ballSpeed: Math.hypot(vx, vy),
-    interceptors,
-    loose: trigger.loose,
-    press: trigger.press,
-    trigger: trigger.trigger,
-    triggerReason: trigger.reason,
-    boundary: [],
-  };
   field.boundary = interceptBoundarySegments(field);
   return field;
 }

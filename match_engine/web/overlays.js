@@ -385,8 +385,12 @@ function ensureInterceptCanvas(cols, rows) {
  */
 export function drawInterceptField(ctx, rect, field, alpha = 1, options = {}) {
   if (!field || !(field.cols > 0) || !(field.rows > 0) || alpha <= 0.01) return;
+  // The shader evaluates the model at every pixel of its own small surface
+  // and this composites it up to pitch size. Half resolution is deliberate:
+  // it is 4× cheaper and the smooth upscale reads as a liquid cloud, while
+  // the macro blue/pink regions stay clearly legible.
   const glImage = options.gl
-    ? options.gl.render(field, options.players, options.ball, rect.w, rect.h)
+    ? options.gl.render(field, options.players, options.ball, rect.w * 0.5, rect.h * 0.5)
     : null;
   if (glImage) {
     ctx.save();
@@ -413,7 +417,7 @@ export function drawInterceptField(ctx, rect, field, alpha = 1, options = {}) {
         // below supplies the crisp edge that bilinear upscaling cannot.
         const glow = Math.pow(Math.min(1, (total - 0.012) / 0.75), 0.65);
         if (glow <= 0.004) continue;
-        const lift = 0.2 * Math.min(1, total * 1.15);
+        const lift = 0.1 * Math.min(1, total * 1.15);
         const r = HOME_BLUE[0] + (AWAY_PINK[0] - HOME_BLUE[0]) * share;
         const g = HOME_BLUE[1] + (AWAY_PINK[1] - HOME_BLUE[1]) * share;
         const b = HOME_BLUE[2] + (AWAY_PINK[2] - HOME_BLUE[2]) * share;
