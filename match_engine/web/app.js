@@ -26,9 +26,11 @@ import {
   drawEventFx,
   drawFrozenFrame,
   drawHeatmap,
+  drawInterceptField,
   drawOffsideLine,
   drawPassingNetwork,
   drawSubstitutionFx,
+  drawTeamShapes,
   drawVisionCone,
   drawVisionField,
   laneTargetHits,
@@ -42,6 +44,8 @@ import { drawDribbleLayer } from './dribbleOverlay.js';
 import { createPlayerPanel } from './playerPanel.js';
 import { createAttackLaneTracker } from './attackLanes.js';
 import { createAttackChannelTracker } from './attackChannels.js';
+import { INTERCEPT, computeInterceptField } from './intercept.js';
+import { createTeamShapeTracker, teamShapeGeometry } from './teamShape.js';
 import { createMinimap } from './minimap.js';
 import { createHighlightTracker } from './highlights.js';
 import { createClipRecorder } from './replay3d/clipStore.js';
@@ -109,6 +113,7 @@ const els = {
   fwd5: document.getElementById('fwd5'),
   browse: document.getElementById('browse'),
   shuffle: document.getElementById('shuffle-effects'),
+  interceptHold: document.getElementById('intercept-hold'),
   filelist: document.getElementById('filelist'),
   matchList: document.getElementById('match-list'),
   matchInfo: document.getElementById('match-info'),
@@ -575,6 +580,11 @@ const passingNet = createPassingNetwork();
 const networkFade = createNetworkFade();
 const attackLanesFx = createAttackLaneTracker();
 const attackChannelsFx = createAttackChannelTracker();
+const teamShapesFx = createTeamShapeTracker();
+let interceptField = null;
+let lastInterceptCompute = -Infinity;
+let interceptAlpha = 0;
+let interceptHold = false;
 let networkPulse = null;
 
 const LAYER_LABELS = Object.freeze({
@@ -709,6 +719,8 @@ let lastChannelCompute = -Infinity;
 let lastChannelData = [];
 // Frame-to-frame velocity per team:shirt (the render buffer has no velocity).
 const playerVelocity = new Map();
+// Ball velocity for the intercept model, derived from the last two snapshots.
+let ballMotionSample = null;
 // Ball presentation: a long white trail plus a gentle marker bump and a
 // white/pink possession ring on the player in possession. All live in
 // ballMotion.js and are independently toggleable from the effects bar.
@@ -781,6 +793,11 @@ function resetOverlayState() {
   playerRoles = [];
   formations = ['—', '—'];
   networkFade.reset();
+  teamShapesFx.reset();
+  interceptField = null;
+  lastInterceptCompute = -Infinity;
+  interceptAlpha = 0;
+  ballMotionSample = null;
 }
 
 /** Accumulate both teams' positions at most every 0.25 s of match time. */
@@ -951,6 +968,20 @@ function drawOverlays(players, possessionTeam, setPieceActive, dt, ball) {
     for (const { team, alpha } of teams) {
       drawHeatmap(ctx, rect, heat[team], team, alpha, getVariant('heatmap'));
     }
+  }
+
+  // Time-to-intercept control surface: below every line layer so the shaded
+  // spaces never fight the pass network or the bodies. Blue and pink shares
+  // are already blended per cell by the control model.
+  if (effects.isVisible('intercept') && interceptField && interceptAlpha > 0.01) {
+    drawInterceptField(ctx, rect, interceptField, interceptAlpha, { toScreen, players });
+  }
+
+  // Both convex hulls stay visible together: this layer compares the two
+  // team shapes rather than following possession. A rapid shrink while
+  // defending pulses that team's outline and area label.
+  if (effects.isVisible('teamShape') && shapeState.length > 0) {
+    drawTeamShapes(ctx, toScreen, shapeState, 1);
   }
 
   // Dribble zones: drawn for the panel's current scope — the followed team
@@ -1513,6 +1544,23 @@ function render(dt = 0) {
   }
   const bo = (total - 1) * ENTITY_STRIDE;
   const ball = { x: buffer[bo], y: buffer[bo + 1], z: buffer[bo + 2] };
+  const prevBall = ballMotionSample;
+  const ballDt = prevBall ? simNow - prevBall.t : 0;
+  if (prevBall && ballDt > 1e-4 && ballDt <= 0.5) {
+    let vx = (ball.x - prevBall.x) / ballDt;
+    let vy = (ball.y - prevBall.y) / ballDt;
+    const speed = Math.hypot(vx, vy);
+    if (speed > 35) {
+      vx = (vx / speed) * 35;
+      vy = (vy / speed) * 35;
+    }
+    ball.vx = vx;
+    ball.vy = vy;
+  } else {
+    ball.vx = 0;
+    ball.vy = 0;
+  }
+  ballMotionSample = { x: ball.x, y: ball.y, t: simNow };
   lastPlayers = players;
   lastBall = ball;
   // Feed the 3D replay ring at 10 Hz. This is a pure JS copy of the snapshot
@@ -2170,6 +2218,15 @@ if (els.shuffle) {
     effects.toggleShuffle();
     syncEffectButtons();
     clearPresetState();
+  });
+}
+if (els.interceptHold) {
+  els.interceptHold.addEventListener('click', () => {
+    interceptHold = !interceptHold;
+    els.interceptHold.setAttribute('aria-pressed', String(interceptHold));
+    setStatus(interceptHold
+      ? 'Intercept field pinned at full strength.'
+      : 'Intercept field: automatic loose-ball and high-press fade.');
   });
 }
 

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { ROLE, raycastVision, visionCone } from './analysis.js';
+import { computeInterceptField } from './intercept.js';
+import { teamShapeGeometry } from './teamShape.js';
 import { createPassingNetwork } from './graphs.js';
 import { createHeatmap } from './heatmap.js';
 import {
@@ -10,8 +12,10 @@ import {
   drawAttackChannels,
   drawAttackLanes,
   drawHeatmap,
+  drawInterceptField,
   drawOffsideLine,
   drawPassingNetwork,
+  drawTeamShapes,
   drawVisionCone,
   drawFrozenFrame,
   drawVisionField,
@@ -560,4 +564,53 @@ test('frozen frame draws previous-possession ghosts underneath', () => {
   }, 1);
   // Two previous bodies + one current body, each an arc.
   assert.ok(calls.filter(([n]) => n === 'arc').length >= 3);
+});
+
+function shapeSide(team, cx, halfW, halfD) {
+  const xs = [-halfW, -halfW / 2, halfW / 2, halfW];
+  const ys = [-halfD, -halfD / 2, halfD / 2, halfD];
+  const out = [];
+  let shirt = 2;
+  for (const x of xs) {
+    for (const y of [ys[0], ys[3]]) out.push({ x: cx + x, y, team, shirt: shirt++, role: ROLE.DEF });
+  }
+  while (out.length < 10) out.push({ x: cx + (out.length - 8), y: halfD / 2, team, shirt: shirt++, role: ROLE.MID });
+  return out;
+}
+
+test('the intercept field raster and arrival tags are drawn', () => {
+  const { ctx, calls } = makeCtx();
+  const players = [
+    ...shapeSide(0, -4, 14, 8),
+    ...shapeSide(1, 14, 14, 8),
+  ];
+  const field = computeInterceptField(players, { x: 0, y: 0 }, { vx: 3, vy: 1 }, {
+    possessionTeam: -1,
+  });
+  drawInterceptField(ctx, { x: 60, y: 40, w: 900, h: 580 }, field, 1, { toScreen, players });
+  const drawn = calls.find(([n]) => n === 'drawImage');
+  assert.ok(drawn, 'control raster composited onto the pitch');
+  assert.deepEqual(drawn.slice(2), [60, 40, 900, 580]);
+  const tags = calls.filter(([n]) => n === 'fillText').map(([, text]) => text);
+  assert.ok(tags.some((text) => /^\d+\.\d+s$/.test(text)), `no arrival tag: ${tags}`);
+});
+
+test('team shapes fill and stroke with blue/pink gradients and area labels', () => {
+  const { ctx, calls } = makeCtx();
+  const players = [
+    ...shapeSide(0, 0, 20, 10),
+    ...shapeSide(1, 30, 12, 7),
+  ];
+  const shapes = [teamShapeGeometry(players, 0), teamShapeGeometry(players, 1)]
+    .filter(Boolean)
+    .map((shape) => ({ ...shape, pulse: 0.8 }));
+  drawTeamShapes(ctx, toScreen, shapes, 1);
+  assert.ok(calls.some(([n]) => n === 'createRadialGradient'), 'radial fill gradient');
+  assert.ok(calls.some(([n]) => n === 'createLinearGradient'), 'outline gradient');
+  const labels = calls.filter(([n]) => n === 'fillText').map(([, text]) => text);
+  assert.equal(labels.filter((text) => /m²$/.test(text)).length, 2);
+  const stops = calls.filter(([n]) => n === 'addColorStop');
+  assert.ok(stops.some(([, , color]) => color.includes('82,180,245')), 'home blue stop');
+  assert.ok(stops.some(([, , color]) => color.includes('200,97,209')), 'away pink stop');
+  assert.ok(calls.some(([n]) => n === 'stroke'));
 });

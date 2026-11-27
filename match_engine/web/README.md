@@ -35,6 +35,10 @@ web/
 ├── dribbleOverlay.test.mjs
 ├── playerPanel.js     # slide-in analysis panel (team lens + per-player lens)
 ├── playerPanel.test.mjs
+├── intercept.js       # time-to-intercept control grid + loose-ball/press trigger
+├── intercept.test.mjs
+├── teamShape.js       # convex hull, area and defensive-shrink pulse
+├── teamShape.test.mjs
 ├── transitions.js     # renderer-only substitution choreography
 ├── transitions.test.mjs
 ├── replay3d/          # 3D highlight replay experiment (see below)
@@ -215,17 +219,44 @@ analysis layer error).
 
 ## Team analysis overlays
 
-The overlays **follow possession**: exactly one team is shown at a time (the
-side in possession). The layer waits for 0.35 s of stable possession and then
+Most overlays **follow possession**: one team is shown at a time (the side in
+possession). The layer waits for 0.35 s of stable possession and then
 crossfades over 0.18 s, so turnovers never cause the whole analysis to
-flicker. Every analytical layer is on by default and can be switched off
-independently from the effects bar above the pitch.
+flicker. **Team shape** is the deliberate exception: both convex hulls are
+visible together because the layer compares the two blocks. Every analytical
+layer is on by default and can be switched off independently from the effects
+bar above the pitch.
 
 - **Shape (triangle)** — three unit segments traced through the current
   defenders, midfielders and forwards (the GK is excluded), plus a translucent
   triangle joining the three unit centroids. DEF / MID / ATT are colour-coded
   and labelled at the end of each segment. A unit with one player shows a dot
   instead of a line; the triangle only appears when all three units exist.
+- **Intercept field** — a time-to-intercept control surface computed per 2 m
+  pitch cell from the ball's position and velocity plus every outfielder's
+  position and current velocity vector. For each cell the model compares the
+  ball's rolling arrival time (with friction and a lateral smear) against each
+  team's quickest stop-to-stop arrival; the team that wins the race tints the
+  cell, and the two shares blend blue→pink across contested space. The shaded
+  surface is a smoothed 53×34 raster, so the colour transition is a real
+  gradient rather than hard team boundaries. Intensity rises where the ball
+  will arrive soon and one side wins clearly. The layer idles at a quiet 34 %
+  wash whenever its toggle is on; it fades to full automatically for a loose
+  ball in midfield (nobody within 1.6 m, ball 0.8–12 m/s) or when a side
+  without possession pushes at least three outfielders into an 18 m ring
+  around a ball already in their attacking half. The quickest two interceptors
+  per team get their arrival time tagged on the pitch. **Hold field** beside
+  the toggle pins the surface at full strength for manual heavy analysis.
+- **Team shape** — the convex hull of each side's ten outfield players (GK
+  excluded), drawn for both teams at once: home in blue, away in pink. Fill
+  and outline are gradients in the team ramp, and the polygon's rule-of-shape
+  area is printed at its centroid in square metres. An area baseline is kept
+  over a 2.5 s window; while that team is defending, a 14 % loss inside the
+  window (minimum 60 m² baseline) triggers a 2.3 Hz pulse: a wider, brighter
+  outline with a soft white core, decaying over roughly a second with a short
+  cooldown so a sustained collapse reads as one transition. The layer compares
+  the two shapes, so unlike the possession-following overlays it never
+  crossfades away.
 - **Passing network** — three dynamic bands in the possession
   team's colours: defenders in teal, midfielders in violet, attackers in
   rose (the keeper is excluded). A band follows live shape, not just the

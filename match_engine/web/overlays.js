@@ -357,6 +357,188 @@ export function drawAnalysis(ctx, toScreen, players, team, alpha, ball, possessi
   ctx.restore();
 }
 
+// ── Time-to-intercept field ────────────────────────────────────
+//
+// The pure control model lives in intercept.js; this is only the shaded
+// surface. Each cell already carries a blue share and a pink share, so the
+// raster itself is a continuous colour gradient once Canvas smooths it up
+// from the 2 m grid. Hot cells are lifted toward white for a soft glow.
+const INTERCEPT_CACHE = { canvas: null, ctx: null, field: null };
+const HOME_BLUE = TEAM_RGB.home;
+const AWAY_PINK = TEAM_RGB.away;
+
+function ensureInterceptCanvas(cols, rows) {
+  if (!INTERCEPT_CACHE.canvas) {
+    INTERCEPT_CACHE.canvas = document.createElement('canvas');
+    INTERCEPT_CACHE.ctx = INTERCEPT_CACHE.canvas.getContext('2d');
+  }
+  if (INTERCEPT_CACHE.canvas.width !== cols || INTERCEPT_CACHE.canvas.height !== rows) {
+    INTERCEPT_CACHE.canvas.width = cols;
+    INTERCEPT_CACHE.canvas.height = rows;
+    INTERCEPT_CACHE.field = null;
+  }
+}
+
+/**
+ * Draw the time-to-intercept surface inside `rect` (the pitch box in screen
+ * pixels) plus small arrival-time tags on the quickest interceptors.
+ */
+export function drawInterceptField(ctx, rect, field, alpha = 1, options = {}) {
+  if (!field || !(field.cols > 0) || !(field.rows > 0) || alpha <= 0.01) return;
+  ensureInterceptCanvas(field.cols, field.rows);
+  if (INTERCEPT_CACHE.field !== field) {
+    INTERCEPT_CACHE.field = field;
+    const image = INTERCEPT_CACHE.ctx.createImageData(field.cols, field.rows);
+    const data = image.data;
+    const { home, away } = field;
+    for (let i = 0; i < home.length; i++) {
+      const h = home[i];
+      const a = away[i];
+      const total = h + a;
+      if (total <= 0.008) continue;
+      const share = a / total;
+      const glow = Math.pow(total, 0.62);
+      const lift = 0.24 * Math.min(1, total * 1.15);
+      const r = HOME_BLUE[0] + (AWAY_PINK[0] - HOME_BLUE[0]) * share;
+      const g = HOME_BLUE[1] + (AWAY_PINK[1] - HOME_BLUE[1]) * share;
+      const b = HOME_BLUE[2] + (AWAY_PINK[2] - HOME_BLUE[2]) * share;
+      const o = i * 4;
+      data[o] = r + (255 - r) * lift;
+      data[o + 1] = g + (255 - g) * lift;
+      data[o + 2] = b + (255 - b) * lift;
+      data[o + 3] = 255 * Math.min(0.95, glow);
+    }
+    INTERCEPT_CACHE.ctx.putImageData(image, 0, 0);
+  }
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = Math.min(0.9, alpha);
+  ctx.drawImage(INTERCEPT_CACHE.canvas, rect.x, rect.y, rect.w, rect.h);
+  ctx.restore();
+
+  // Arrival tags only during the heavy phase; at the quiet manual wash they
+  // would be noise on top of every other label.
+  const toScreen = options.toScreen;
+  if (!toScreen || alpha < 0.55 || !field.interceptors?.length) return;
+  const shown = [0, 0];
+  ctx.save();
+  ctx.font = '700 9px ui-sans-serif, Manrope, system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  for (const pick of field.interceptors) {
+    if (!Number.isFinite(pick.time)) continue;
+    if (shown[pick.team] >= 2) continue;
+    shown[pick.team]++;
+    const player = options.players?.find((p) => p.team === pick.team && p.shirt === pick.shirt);
+    if (!player) continue;
+    const [sx, sy] = toScreen(player.x, player.y);
+    const rgb = TEAM_RGB[pick.team === 1 ? 'away' : 'home'].join(',');
+    ctx.beginPath();
+    ctx.arc(sx, sy, 8, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(${rgb},${(0.55 * alpha).toFixed(3)})`;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    const text = `${pick.time.toFixed(1)}s`;
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(23,20,55,0.85)';
+    ctx.strokeText(text, sx + 11, sy - 10);
+    ctx.fillStyle = `rgba(${rgb},${(0.92 * alpha).toFixed(3)})`;
+    ctx.fillText(text, sx + 11, sy - 10);
+  }
+  ctx.restore();
+}
+
+// ── Team shape (convex hull) ───────────────────────────────────
+const SHAPE_LIGHT = Object.freeze({
+  home: [140, 198, 251],
+  away: [229, 168, 232],
+});
+
+function traceShapePath(ctx, points) {
+  if (!points?.length) return false;
+  ctx.beginPath();
+  ctx.moveTo(points[0][0], points[0][1]);
+  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1]);
+  ctx.closePath();
+  return true;
+}
+
+/**
+ * Both teams' convex hulls at once. Fill and outline are gradients in the
+ * team's blue/pink ramp; a rapid defensive shrink adds a wider, pulsing
+ * outline and brightens the fill. The area label sits at the hull centroid.
+ */
+export function drawTeamShapes(ctx, toScreen, shapes, alpha = 1) {
+  if (!shapes?.length || alpha <= 0.01) return;
+  for (const shape of shapes) {
+    if (!shape || !shape.points || shape.points.length < 3) continue;
+    const pts = shape.points.map((p) => toScreen(p.x, p.y));
+    if (!traceShapePath(ctx, pts)) continue;
+    const team = shape.team === 1 ? 1 : 0;
+    const rgb = TEAM_RGB[team === 1 ? 'away' : 'home'];
+    const light = SHAPE_LIGHT[team === 1 ? 'away' : 'home'];
+    const rgbCss = rgb.join(',');
+    const [cx, cy] = shape.centroid
+      ? toScreen(shape.centroid.x, shape.centroid.y)
+      : pts[0];
+    const pulse = Math.min(1, Math.max(0, shape.pulse || 0));
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const [x, y] of pts) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    const radius = Math.max(18, Math.hypot(maxX - minX, maxY - minY) * 0.62);
+
+    // Radial fill: hottest at the centroid and transparent at the outline.
+    const fill = ctx.createRadialGradient(cx, cy, Math.min(10, radius * 0.15), cx, cy, radius);
+    fill.addColorStop(0, `rgba(${rgbCss},${((0.16 + 0.14 * pulse) * alpha).toFixed(3)})`);
+    fill.addColorStop(0.62, `rgba(${rgbCss},${((0.075 + 0.055 * pulse) * alpha).toFixed(3)})`);
+    fill.addColorStop(1, `rgba(${rgbCss},0)`);
+    ctx.save();
+    ctx.fillStyle = fill;
+    ctx.fill();
+
+    // Linear outline ramp across the shape: saturated at the deep edge,
+    // lighter at the leading edge. Named colours stay in the blue/pink family.
+    const line = ctx.createLinearGradient(minX, maxY, maxX, minY);
+    line.addColorStop(0, `rgba(${rgbCss},${((0.82 + 0.16 * pulse) * alpha).toFixed(3)})`);
+    line.addColorStop(1, `rgba(${light.join(',')},${((0.38 + 0.22 * pulse) * alpha).toFixed(3)})`);
+    ctx.strokeStyle = line;
+    ctx.lineWidth = 1.6 + pulse * 2.2;
+    ctx.stroke();
+
+    if (pulse > 0.02) {
+      ctx.strokeStyle = `rgba(${rgbCss},${(0.16 * pulse * alpha).toFixed(3)})`;
+      ctx.lineWidth = 6 + pulse * 5;
+      ctx.stroke();
+      ctx.strokeStyle = `rgba(255,255,255,${(0.18 * pulse * alpha).toFixed(3)})`;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    if (alpha > 0.2 && shape.area >= 1) {
+      const text = `${Math.round(shape.area)} m²`;
+      ctx.font = '700 10px ui-sans-serif, Manrope, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(23,20,55,0.85)';
+      ctx.strokeText(text, cx, cy);
+      ctx.fillStyle = `rgba(${rgbCss},${(0.9 * alpha).toFixed(3)})`;
+      ctx.fillText(text, cx, cy);
+    }
+    ctx.restore();
+  }
+}
+
 // ── Frozen-frame comparison ────────────────────────────────────
 /**
  * Ghost of a captured instant: dashed bodies, a dashed ball and a faint

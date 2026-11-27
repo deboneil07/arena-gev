@@ -7,7 +7,7 @@ const ALL = Object.freeze(EFFECTS.map((effect) => effect.key));
 
 export const PRESETS = Object.freeze({
   broadcast: Object.freeze(['heatmap', 'offside', 'analysis', 'ballTrail', 'carrierGrow']),
-  tactical: Object.freeze(['heatmap', 'network', 'offside', 'analysis', 'passingLanes', 'attackChannels', 'visionCone', 'ballTrail', 'carrierGrow']),
+  tactical: Object.freeze(['heatmap', 'network', 'offside', 'analysis', 'intercept', 'teamShape', 'passingLanes', 'attackChannels', 'visionCone', 'ballTrail', 'carrierGrow']),
   clean: Object.freeze([]),
   all: ALL,
 });

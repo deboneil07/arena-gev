@@ -13,7 +13,7 @@ test('presets cover coherent layer sets', () => {
   assert.ok(PRESETS.tactical.includes('ballTrail'));
   assert.ok(PRESETS.tactical.includes('carrierGrow'));
   assert.equal(PRESETS.clean.length, 0);
-  assert.equal(PRESETS.all.length, 10);
+  assert.equal(PRESETS.all.length, 12);
 });
 
 test('preset names validate', () => {

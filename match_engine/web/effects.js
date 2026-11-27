@@ -11,6 +11,8 @@ export const EFFECTS = Object.freeze([
   Object.freeze({ key: 'network', label: 'Passing network' }),
   Object.freeze({ key: 'offside', label: 'Offside line' }),
   Object.freeze({ key: 'analysis', label: 'Analysis' }),
+  Object.freeze({ key: 'intercept', label: 'Intercept field' }),
+  Object.freeze({ key: 'teamShape', label: 'Team shape' }),
   Object.freeze({ key: 'passingLanes', label: 'Pass lanes' }),
   Object.freeze({ key: 'attackChannels', label: 'Run channels' }),
   Object.freeze({ key: 'visionCone', label: 'Vision cone' }),
