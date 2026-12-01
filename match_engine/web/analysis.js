@@ -72,6 +72,15 @@ export const ANALYSIS = Object.freeze({
   attackLaneCarrierRadius: 3.5, // metres from ball to identify the carrier
   attackLaneOptionLimit: 12, // score every viable receiver before bucketing
 
+  // Run channels: only the best and next-best run are drawn, and they switch
+  // off once the ball reaches the final-third edge. A runner already inside
+  // the box finds his own gap — no arrow is drawn for him.
+  attackChannelFinalThirdX: 35.0, // attacking depth at which run channels disable
+  attackChannelMaxResults: 2,
+  attackChannelBoxX: 40.5, // penalty-box depth, metres of attacking depth
+  attackChannelBoxHalfY: 20.16, // full penalty-box half-width, metres
+  attackChannelGapRadius: 14.0, // opponents considered when measuring a landing gap
+
   // Space control: local grid around the threat, cells the attacker wins by
   // more than this margin (seconds) over the nearest defender.
   spaceGridHalf: 4.0, // metres each way
@@ -1002,15 +1011,87 @@ function runCurveOffset(from, to, opponents) {
 }
 
 /**
- * Attack channels: probable runs forwards SHOULD make during a counter.
- * Returns [{ from:{x,y}, to:{x,y}, player, score, curve }].
+ * Free gap (metres, 0..18) at a landing point. Nearby opponents are projected
+ * onto the endpoint's y axis: the gap is the space between the closest
+ * opponent above and the closest below. One-sided or empty landings read as a
+ * generous 9 m / 18 m respectively. Deterministic, no velocity assumptions.
+ */
+function gapAt(x, y, opps, dir) {
+  const r = ANALYSIS.attackChannelGapRadius;
+  let above = Infinity;
+  let below = -Infinity;
+  for (const o of opps ?? []) {
+    if (!o || !Number.isFinite(o.x) || !Number.isFinite(o.y)) continue;
+    if (Math.abs((o.x - x) * dir) > r) continue;
+    if (Math.abs(o.y - y) > r) continue;
+    if (o.y >= y) above = Math.min(above, o.y);
+    else below = Math.max(below, o.y);
+  }
+  if (above !== Infinity && below !== -Infinity) {
+    return Math.max(0, Math.min(18, above - below));
+  }
+  if (above !== Infinity || below !== -Infinity) return 9;
+  return 18;
+}
+
+/** 0..1: narrow goal angle + the sampled run pointing at the goal centre. */
+function endpointAngleScore(from, to, goal) {
+  const runX = to.x - from.x;
+  const runY = to.y - from.y;
+  const runLen = Math.hypot(runX, runY);
+  const gx = goal.x - to.x;
+  const gy = goal.y - to.y;
+  const goalLen = Math.hypot(gx, gy);
+  let centrality = 0;
+  if (goalLen > 1e-6) {
+    // Work in the attacking frame so the away goal mirrors the home goal.
+    const angle = Math.abs(Math.atan2(gy, gx * Math.sign(goal.x) || gx));
+    centrality = clamp01(1 - angle / (Math.PI / 2));
+  }
+  let alignment = 0;
+  if (runLen > 1e-6 && goalLen > 1e-6) {
+    alignment = clamp01((runX * gx + runY * gy) / (runLen * goalLen));
+  }
+  return clamp01(0.55 * centrality + 0.45 * alignment);
+}
+
+/** 0..1: congestion/support around the landing point, counter-friendly. */
+function situationScore(x, y, ball, dir, opps, mates) {
+  let goalSide = 0;
+  let behindBall = 0;
+  for (const o of opps ?? []) {
+    if (!o || !Number.isFinite(o.x) || !Number.isFinite(o.y)) continue;
+    const ahead = (o.x - x) * dir;
+    if (ahead > 0 && ahead < 45) goalSide++;
+    if (ball && Number.isFinite(ball.x) && (o.x - ball.x) * dir < 0) behindBall++;
+  }
+  let support = 0;
+  for (const m of mates ?? []) {
+    if (!m || !Number.isFinite(m.x) || !Number.isFinite(m.y)) continue;
+    const ahead = (m.x - x) * dir;
+    if (ahead > 0 && ahead < 35 && Math.abs(m.y - y) < 22) support++;
+  }
+  return clamp01(
+    0.5 * clamp01(1 - goalSide / 6) +
+    0.3 * clamp01(support / 3) +
+    0.2 * clamp01(1 - behindBall / 6),
+  );
+}
+
+/**
+ * Attack channels: the best and next-most-impactful runs forwards SHOULD make
+ * during a counter. Disabled once the ball reaches the final-third edge.
+ * Returns [{ from, to, player, score, gain, margin, curve, landing,
+ * gap, gapScore, angleScore, situationScore, boxEntry }].
  */
 export function attackChannels(players, ball, team, dir, opponents) {
   if (!players?.length || !ball) return [];
   const teamPlayers = players.filter((p) => p.team === team);
   if (teamPlayers.length === 0) return [];
   const progress = ball.x * dir;
-  if (progress < 15) return [];
+  // Run channels are a build-up/counter read: no arrow before halfway and
+  // none once the ball reaches the final-third edge.
+  if (progress < 15 || progress >= ANALYSIS.attackChannelFinalThirdX) return [];
   const opps = opponents ?? players.filter((p) => p.team !== team);
   const goal = { x: dir * 52.5, y: 0 };
   const forwards = teamPlayers.filter(
@@ -1024,14 +1105,17 @@ export function attackChannels(players, ball, team, dir, opponents) {
 
   for (const p of targets) {
     if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    // A runner already inside the box finds his own gap — no channel here.
+    if (p.x * dir > ANALYSIS.attackChannelBoxX && Math.abs(p.y) < ANALYSIS.attackChannelBoxHalfY) continue;
     const baseValue = xtAt(p.x, p.y, dir);
     const goalAngle = Math.atan2(goal.y - p.y, goal.x - p.x);
     const speed = Number.isFinite(p.speed) && p.speed > 1 ? p.speed : 7;
+    const atBoxEdge = p.x * dir > 30;
     let best = null;
 
     // Sample short, readable run endpoints: 6/9/12 m ahead, fanned 20°
-    // around the goal vector. Score by xT gain and the time the runner gains
-    // on the nearest defender.
+    // around the goal vector. Score by xT gain, time gained on defenders,
+    // landing gap, goal angle and service-lane clearance.
     for (const radius of [6, 9, 12]) {
       for (const da of [-0.35, -0.175, 0, 0.175, 0.35]) {
         const ang = goalAngle + da;
@@ -1050,14 +1134,40 @@ export function attackChannels(players, ball, team, dir, opponents) {
           defT = Math.min(defT, arrivalTime(distance(o, { x: ex, y: ey }), Math.max(4, oSpeed + 2), 6));
         }
         const margin = Number.isFinite(defT) ? defT - runT : 3;
+        const gap = gapAt(ex, ey, opps, dir);
+        const inBox = ex * dir > ANALYSIS.attackChannelBoxX
+          && Math.abs(ey) < ANALYSIS.attackChannelBoxHalfY;
+
+        // A runner at the edge must enter through a gap or bend his run.
+        if (atBoxEdge && inBox && gap < 4) continue;
+
+        const gapScore = clamp01(gap / 18);
+        const angleScore = endpointAngleScore({ x: p.x, y: p.y }, { x: ex, y: ey }, goal);
+        const situation = situationScore(ex, ey, ball, dir, opps, teamPlayers);
         const laneClear = passLaneClear(ball, { x: ex, y: ey }, opps, 2.5) ? 1 : 0;
-        const score = clamp01(
-          0.55 * clamp01(gain * 4) +
-          0.35 * clamp01(margin / 2) +
-          0.10 * laneClear,
+        let score = clamp01(
+          0.30 * clamp01(gain * 4) +
+          0.22 * clamp01(margin / 2) +
+          0.20 * gapScore +
+          0.16 * angleScore +
+          0.12 * laneClear,
         );
+        const boxEntry = inBox && gap >= 4;
+        if (atBoxEdge && inBox && gap >= 5) score = clamp01(score + 0.10);
+
         if (!best || score > best.score) {
-          best = { x: ex, y: ey, score, gain, margin };
+          best = {
+            x: ex,
+            y: ey,
+            score,
+            gain,
+            margin,
+            gap,
+            gapScore,
+            angleScore,
+            situationScore: situation,
+            boxEntry,
+          };
         }
       }
     }
@@ -1089,11 +1199,16 @@ export function attackChannels(players, ball, team, dir, opponents) {
       margin: best.margin,
       curve: runCurveOffset({ x: p.x, y: p.y }, { x: best.x, y: best.y }, opps),
       landing,
+      gap: best.gap,
+      gapScore: best.gapScore,
+      angleScore: best.angleScore,
+      situationScore: best.situationScore,
+      boxEntry: best.boxEntry,
     });
   }
 
   out.sort((a, b) => b.score - a.score);
-  return out.slice(0, 3);
+  return out.slice(0, ANALYSIS.attackChannelMaxResults);
 }
 
 /** Stable per-player hash (team + shirt), no engine id needed. */

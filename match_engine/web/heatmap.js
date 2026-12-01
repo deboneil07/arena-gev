@@ -72,3 +72,51 @@ export function createHeatmap({
     },
   };
 }
+
+/**
+ * Identity key for one physical player. (team, shirt) is the established
+ * identity across the renderer (velocity, emphasis, roster lookup).
+ */
+export function playerHeatKey(team, shirt) {
+  return `${team | 0}:${shirt | 0}`;
+}
+
+/**
+ * Per-player density fields: one cumulative grid per (team, shirt), created
+ * lazily on first sample. Sampled alongside the team heat so a focused
+ * player's map always covers the same match span as the team wash.
+ */
+export function createPlayerHeatStore(options) {
+  const heats = new Map();
+
+  function get(team, shirt) {
+    return heats.get(playerHeatKey(team, shirt)) ?? null;
+  }
+
+  function sampleAll(players, weight = 1) {
+    for (const p of players ?? []) {
+      if (!p || (p.team !== 0 && p.team !== 1) || !Number.isFinite(p.shirt)) continue;
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      const key = playerHeatKey(p.team, p.shirt);
+      let heat = heats.get(key);
+      if (!heat) {
+        heat = createHeatmap(options);
+        heats.set(key, heat);
+      }
+      heat.sample([p], weight);
+    }
+  }
+
+  function reset() {
+    heats.clear();
+  }
+
+  return {
+    get,
+    sampleAll,
+    reset,
+    get size() {
+      return heats.size;
+    },
+  };
+}

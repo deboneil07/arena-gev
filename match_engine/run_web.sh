@@ -43,4 +43,6 @@ echo "  Open  http://localhost:${PORT}/web/"
 echo "  Stop  Ctrl+C"
 echo "════════════════════════════════════════════════════════"
 echo ""
-exec "$PY" -m http.server "$PORT"
+# No-store headers: a normal reload must pick up edited JS modules instead of
+# serving a stale app.js/graphs.js from the browser cache.
+exec "$PY" tools/serve_nocache.py "$PORT"

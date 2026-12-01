@@ -785,13 +785,19 @@ test('attackChannels proposes meaningful forward runs', () => {
     { x: -10, y: 5, team: 1, role: ROLE.DEF, shirt: 5, speed: 4 },
   ];
   const channels = attackChannels(players, { x: 16, y: 0 }, 0, 1, players.filter((q) => q.team === 1));
-  assert.ok(channels.length > 0 && channels.length <= 3);
+  assert.ok(channels.length > 0 && channels.length <= ANALYSIS.attackChannelMaxResults);
   for (const ch of channels) {
     const len = Math.hypot(ch.to.x - ch.from.x, ch.to.y - ch.from.y);
     assert.ok(len >= 5, `run ${len} should be a real movement arrow`);
     assert.ok(len <= 13, `run ${len} should stay short and readable`);
     assert.ok(ch.score >= 0 && ch.score <= 1);
     assert.ok(Number.isFinite(ch.to.x) && Number.isFinite(ch.to.y));
+    // New contract fields.
+    assert.ok(Number.isFinite(ch.gap) && ch.gap >= 0 && ch.gap <= 18);
+    assert.ok(Number.isFinite(ch.gapScore) && ch.gapScore >= 0 && ch.gapScore <= 1);
+    assert.ok(Number.isFinite(ch.angleScore) && ch.angleScore >= 0 && ch.angleScore <= 1);
+    assert.ok(Number.isFinite(ch.situationScore) && ch.situationScore >= 0 && ch.situationScore <= 1);
+    assert.equal(typeof ch.boxEntry, 'boolean');
     // Every run that finishes on the attacking half names its channel.
     if (ch.to.x >= 0) {
       assert.ok(ch.landing, 'attacking-half runs land in a channel');
@@ -805,22 +811,110 @@ test('attackChannels proposes meaningful forward runs', () => {
   assert.equal(attackChannels(players, { x: -10, y: 0 }, 0, 1, []).length, 0);
 });
 
-test('attackChannels bows the run away from a defender on the line', () => {
+test('attackChannels mirrors cleanly for the away goal', () => {
+  const home = [
+    { x: 20, y: 0, team: 0, role: ROLE.FWD, shirt: 9, speed: 7 },
+    { x: 18, y: 7, team: 0, role: ROLE.MID, shirt: 8, speed: 6 },
+    { x: -12, y: -4, team: 1, role: ROLE.DEF, shirt: 4, speed: 4 },
+  ];
+  const away = home.map((q) => ({ ...q, x: -q.x, y: -q.y }));
+  const mirroredOpps = away.filter((q) => q.team === 1);
+  const homeChannels = attackChannels(home, { x: 16, y: 0 }, 0, 1, home.filter((q) => q.team === 1));
+  const awayChannels = attackChannels(away, { x: -16, y: 0 }, 0, -1, mirroredOpps);
+  assert.equal(awayChannels.length, homeChannels.length);
+  assert.ok(awayChannels.every((ch) => ch.angleScore > 0), 'away runs still score goal centrality');
+  for (let i = 0; i < awayChannels.length; i++) {
+    assert.ok(Math.abs(awayChannels[i].score - homeChannels[i].score) < 1e-9);
+    assert.ok(Math.abs(awayChannels[i].to.x + homeChannels[i].to.x) < 1e-9);
+    assert.ok(Math.abs(awayChannels[i].to.y + homeChannels[i].to.y) < 1e-9);
+  }
+});
+
+test('attackChannels switches off at the final-third edge', () => {
+  const players = [
+    { x: 40, y: 0, team: 0, role: ROLE.FWD, shirt: 9, speed: 7 },
+    { x: 30, y: -10, team: 0, role: ROLE.MID, shirt: 8, speed: 6 },
+    { x: -20, y: 0, team: 1, role: ROLE.DEF, shirt: 4, speed: 4 },
+  ];
+  const opps = players.filter((q) => q.team === 1);
+  // At and past the edge no channels are produced.
+  assert.equal(attackChannels(players, { x: 35, y: 0 }, 0, 1, opps).length, 0);
+  assert.equal(attackChannels(players, { x: 40, y: 0 }, 0, 1, opps).length, 0);
+  // Mirror the geometry for the other direction.
+  assert.equal(attackChannels(players, { x: -35, y: 0 }, 0, -1, opps).length, 0);
+  // Just before the edge the overlay still works.
+  assert.ok(attackChannels(players, { x: 34.9, y: 0 }, 0, 1, opps).length > 0);
+});
+
+test('attackChannels hides runners already at the posts', () => {
+  const players = [
+    { x: 46, y: 2, team: 0, role: ROLE.FWD, shirt: 9, speed: 7 },
+    { x: 20, y: -10, team: 0, role: ROLE.MID, shirt: 8, speed: 6 },
+    { x: -20, y: 0, team: 1, role: ROLE.DEF, shirt: 4, speed: 4 },
+  ];
+  const channels = attackChannels(players, { x: 22, y: 0 }, 0, 1, players.filter((q) => q.team === 1));
+  assert.ok(!channels.some((ch) => ch.player?.shirt === 9), 'no channel for the man in the box');
+  assert.ok(channels.some((ch) => ch.player?.shirt === 8), 'the deeper runner keeps his');
+  // The box exclusion uses the full penalty-box half-width.
+  const wide = [
+    { x: 46, y: 19, team: 0, role: ROLE.FWD, shirt: 9, speed: 7 },
+    { x: 22, y: -10, team: 0, role: ROLE.MID, shirt: 8, speed: 6 },
+  ];
+  assert.ok(!attackChannels(wide, { x: 22, y: 0 }, 0, 1, []).some((ch) => ch.player?.shirt === 9));
+  const outside = [
+    { x: 46, y: 21, team: 0, role: ROLE.FWD, shirt: 9, speed: 7 },
+  ];
+  assert.ok(attackChannels(outside, { x: 22, y: 0 }, 0, 1, []).some((ch) => ch.player?.shirt === 9));
+});
+
+test('attackChannels returns the two best runs sorted by score', () => {
+  const players = [
+    { x: 20, y: 0, team: 0, role: ROLE.FWD, shirt: 9, speed: 7 },
+    { x: 22, y: 8, team: 0, role: ROLE.FWD, shirt: 10, speed: 7 },
+    { x: 19, y: -8, team: 0, role: ROLE.MID, shirt: 8, speed: 6 },
+    { x: -20, y: -5, team: 1, role: ROLE.DEF, shirt: 4, speed: 4 },
+    { x: -18, y: 6, team: 1, role: ROLE.DEF, shirt: 5, speed: 4 },
+  ];
+  const channels = attackChannels(players, { x: 16, y: 0 }, 0, 1, players.filter((q) => q.team === 1));
+  assert.equal(channels.length, ANALYSIS.attackChannelMaxResults);
+  for (let i = 1; i < channels.length; i++) {
+    assert.ok(channels[i - 1].score >= channels[i].score, 'best run comes first');
+  }
+});
+
+test('attackChannels bends a blocked straight run into the larger gap', () => {
   const players = [
     { x: 24, y: 0, team: 0, role: ROLE.FWD, shirt: 9, speed: 7 },
-    { x: 30, y: 0, team: 1, role: ROLE.DEF, shirt: 4, speed: 4 },
+    { x: 30, y: -2, team: 1, role: ROLE.DEF, shirt: 4, speed: 4 },
+    { x: 30, y: 2, team: 1, role: ROLE.DEF, shirt: 5, speed: 4 },
   ];
-  const channels = attackChannels(players, { x: 16, y: 0 }, 0, 1, [players[1]]);
+  const channels = attackChannels(players, { x: 16, y: 0 }, 0, 1, players.filter((q) => q.team === 1));
   assert.equal(channels.length, 1);
-  assert.ok(Math.abs(channels[0].curve) > 1, 'the bowed route avoids the defender');
-  assert.ok(Math.abs(channels[0].curve) <= 4);
-  const len = Math.hypot(
-    channels[0].to.x - channels[0].from.x,
-    channels[0].to.y - channels[0].from.y,
-  );
+  const run = channels[0];
+  assert.notEqual(run.curve, 0, 'the blocked straight line is bent');
+  assert.ok(Math.abs(run.to.y) > 0.5, 'the run lands off the crowded straight line');
+  assert.ok(run.gap >= 8, `the bent run finds the wider gap (${run.gap} m)`);
+  const len = Math.hypot(run.to.x - run.from.x, run.to.y - run.from.y);
   assert.ok(len >= 5 && len <= 13);
-  assert.ok(channels[0].landing);
-  assert.equal(channels[0].landing.lane, laneIndex(channels[0].to.y));
+});
+
+test('attackChannels scores an open landing gap above a blocked one', () => {
+  const base = [
+    { x: 24, y: 0, team: 0, role: ROLE.FWD, shirt: 9, speed: 7 },
+  ];
+  const ball = { x: 16, y: 0 };
+  const open = attackChannels(base, ball, 0, 1, []);
+  const blocked = attackChannels(
+    base,
+    ball,
+    0,
+    1,
+    [{ x: 33, y: 0, team: 1, role: ROLE.DEF, shirt: 4, speed: 4 }],
+  );
+  assert.equal(open.length, 1);
+  assert.equal(blocked.length, 1);
+  assert.ok(open[0].gap > blocked[0].gap, 'the open landing has the larger gap');
+  assert.ok(open[0].score > blocked[0].score, 'and therefore the higher score');
 });
 
 test('lane helpers split the width into four equal attacking channels', () => {

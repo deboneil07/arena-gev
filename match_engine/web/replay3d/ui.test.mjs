@@ -67,18 +67,18 @@ test('the replay stage feeds the clip into the animation system', async () => {
 test('the 3D theatre carries the full analysis UI', async () => {
   for (const id of [
     'r3d-fx', 'r3d-shuffle', 'r3d-presets', 'r3d-lab', 'r3d-readout',
-    'r3d-minimap', 'r3d-momentum', 'r3d-feed', 'r3d-panel-open',
-    'r3d-player-panel', 'r3d-quality',
+    'r3d-minimap', 'r3d-momentum', 'r3d-feed', 'r3d-quality',
   ]) {
     assert.ok(html.includes(`id="${id}"`), `theatre has #${id}`);
   }
-  // All eight analytical layers are toggleable in 3D.
+  // Seven analytical layers are toggleable in 3D (no dribble panel/layer).
   for (const key of [
     'heatmap', 'network', 'offside', 'analysis',
-    'passingLanes', 'attackChannels', 'visionCone', 'dribbles',
+    'passingLanes', 'attackChannels', 'visionCone',
   ]) {
     assert.ok(html.includes(`data-fx="${key}"`), `fx bar toggles ${key}`);
   }
+  assert.ok(!html.includes('data-fx="dribbles"'), 'no dribbles toggle in 3D');
   // Presets mirror the 2D GEV set; quality tiers drive the post pipeline.
   for (const preset of ['broadcast', 'tactical', 'clean', 'all']) {
     assert.ok(html.includes(`data-preset="${preset}"`), `preset ${preset}`);
@@ -86,11 +86,9 @@ test('the 3D theatre carries the full analysis UI', async () => {
   for (const tier of ['high', 'medium', 'low']) {
     assert.ok(html.includes(`data-fxq="${tier}"`), `quality tier ${tier}`);
   }
-  // The theatre player panel reuses the 2D panel shell contract.
-  const panelHtml = html.slice(html.indexOf('id="r3d-player-panel"'));
-  assert.match(panelHtml, /class="pp-tabs"/);
-  assert.match(panelHtml, /class="pp-body"/);
-  assert.match(panelHtml, /class="pp-actions"/);
+  // No player panel anywhere: the analysis panel was removed with the zone.
+  assert.ok(!html.includes('r3d-player-panel'), 'no theatre player panel');
+  assert.ok(!html.includes('id="player-panel"'), 'no 2D player panel');
 });
 
 test('the theatre analysis stack is wired end to end', async () => {
@@ -104,21 +102,22 @@ test('the theatre analysis stack is wired end to end', async () => {
   assert.match(stageSource, /stadium\.setClock/);
   // Clip meta carries match-long context (heat snapshot + analysis index).
   assert.match(appSource, /heat: \{\s*$/m);
-  assert.match(appSource, /index: dribbleIndex/);
-  assert.match(appSource, /getIndex: \(\) => dribbleIndex/);
+  assert.match(appSource, /index: matchIndex/);
+  assert.match(appSource, /getIndex: \(\) => matchIndex/);
   // The projection layer reuses every 2D draw routine and variant.
   for (const fn of [
     'drawHeatmap', 'drawOffsideLine', 'drawAnalysis', 'drawAttackLanes',
     'drawAttackChannels', 'drawPassingNetwork', 'drawVisionField',
-    'drawVisionCone', 'drawDribbleLayer',
+    'drawVisionCone',
   ]) {
     assert.match(analysisSource, new RegExp(`\\b${fn}\\b`), `analysis3d reuses ${fn}`);
   }
+  assert.ok(!analysisSource.includes('drawDribbleLayer'), 'no dribble layer in 3D');
   assert.match(analysisSource, /getVariant\('/);
-  // The controller owns an effect controller, presets, lab, minimap, panel.
+  // The controller owns an effect controller, presets, lab and minimap.
   assert.match(controllerSource, /createEffectController\(\)/);
   assert.match(controllerSource, /createMinimap\(/);
-  assert.match(controllerSource, /createPlayerPanel\(/);
+  assert.ok(!controllerSource.includes('createPlayerPanel'), 'no panel in 3D');
   assert.match(controllerSource, /applyFxPreset\(/);
   assert.match(controllerSource, /stage\.setQuality/);
 });

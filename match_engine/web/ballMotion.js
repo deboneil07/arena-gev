@@ -261,11 +261,12 @@ export function createCarrierEmphasis(options = {}) {
  *
  * Each segment is a quadratic through the sample points (midpoint-to-midpoint),
  * so the line bends with the ball rather than reading as a chain of straight
- * chords. Width and opacity ramp from nothing at the tail to a soft white head
- * under the ball; the round caps keep the tail from ending in a hard pixel.
+ * chords. Width and opacity ramp from nothing at the tail to a soft head
+ * under the ball; both ramps ease out of zero, so the tail melts away instead
+ * of ending in a blunt dot, and the round caps keep every joint seamless.
  * `fade` (0..1) is a global envelope for the smooth speed fade: the caller
  * eases it toward the speed target, so a slowing ball dissolves back to the
- * ball instead of blinking off.
+ * ball instead of blinking off. `color` tints the streak (white by default).
  */
 export function drawBallTrail(ctx, toScreen, points, options = {}) {
   if (!ctx || !points || points.length < 3) return 0;
@@ -273,7 +274,8 @@ export function drawBallTrail(ctx, toScreen, points, options = {}) {
   if (fade <= 0.01) return 0;
   const maxAlpha = (Number.isFinite(options.alpha) ? options.alpha : 0.7) * fade;
   const maxWidth = Number.isFinite(options.width) ? options.width : 2.6;
-  const minWidth = Number.isFinite(options.minWidth) ? options.minWidth : 0.3;
+  const minWidth = Number.isFinite(options.minWidth) ? options.minWidth : 0;
+  const color = typeof options.color === 'string' && options.color ? options.color : '#ffffff';
   const lift = Number.isFinite(options.lift) ? options.lift : 3.0;
   const pts = points.map((p) => {
     const [x, y] = toScreen(p.x, p.y);
@@ -283,7 +285,7 @@ export function drawBallTrail(ctx, toScreen, points, options = {}) {
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  ctx.strokeStyle = '#ffffff';
+  ctx.strokeStyle = color;
   // Tail first so the brighter head is painted last and reads continuous.
   for (let i = 1; i < n; i++) {
     const t = i / (n - 1);
@@ -295,7 +297,7 @@ export function drawBallTrail(ctx, toScreen, points, options = {}) {
     const x1 = next ? (here.x + next.x) / 2 : here.x;
     const y1 = next ? (here.y + next.y) / 2 : here.y;
     ctx.globalAlpha = maxAlpha * Math.pow(t, 1.6);
-    ctx.lineWidth = minWidth + (maxWidth - minWidth) * Math.pow(t, 0.85);
+    ctx.lineWidth = minWidth + (maxWidth - minWidth) * Math.pow(t, 1.35);
     ctx.beginPath();
     ctx.moveTo(x0, y0);
     ctx.quadraticCurveTo(here.x, here.y, x1, y1);

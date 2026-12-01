@@ -6,5 +6,10 @@
 # Listen on the port Render injects via the PORT environment variable.
 :{$PORT} {
 	root * /usr/share/caddy
+	# The app is a static ES-module bundle with no content hashes in its
+	# filenames. Let the browser cache images/fonts, but always revalidate the
+	# HTML, JS and WASM so a redeploy cannot strand a visitor on old effects.
+	@fresh path_regexp \.(html|js|mjs|css|json|wasm)$
+	header @fresh Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
 	file_server
 }

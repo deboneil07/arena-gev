@@ -163,6 +163,32 @@ test('drawBallTrail tapers: tail is thinner and fainter than the head', () => {
   assert.ok(alphas[alphas.length - 1] > 0.5);
 });
 
+test('drawBallTrail melts the tail tip to nothing instead of a blunt dot', () => {
+  const { ctx, calls } = makeCtx();
+  const points = [];
+  for (let i = 0; i < 12; i++) points.push({ x: i * 2, y: 0, z: 0 });
+  drawBallTrail(ctx, toScreen, points);
+  const widths = calls.filter(([name, prop]) => name === 'set' && prop === 'lineWidth')
+    .map(([, , value]) => value);
+  assert.ok(widths[0] < 0.15, `tail tip width ${widths[0]}`);
+  assert.ok(widths[widths.length - 1] > 2, `head width ${widths[widths.length - 1]}`);
+});
+
+test('drawBallTrail defaults to white and honours a team colour', () => {
+  const points = [];
+  for (let i = 0; i < 12; i++) points.push({ x: i * 2, y: 0, z: 0 });
+  const plain = makeCtx();
+  drawBallTrail(plain.ctx, toScreen, points);
+  assert.ok(plain.calls.some(([name, prop, value]) =>
+    name === 'set' && prop === 'strokeStyle' && value === '#ffffff'));
+  const team = makeCtx();
+  drawBallTrail(team.ctx, toScreen, points, { color: '#C861D1' });
+  const strokes = team.calls.filter(([name, prop]) => name === 'set' && prop === 'strokeStyle')
+    .map(([, , value]) => value);
+  assert.ok(strokes.length > 0);
+  assert.ok(strokes.every((value) => value === '#C861D1'), `team strokes ${strokes}`);
+});
+
 test('drawBallTrail no-ops on an empty or single-point history', () => {
   const { ctx, calls } = makeCtx();
   assert.equal(drawBallTrail(ctx, toScreen, []), 0);

@@ -53,28 +53,32 @@ export function rowValue(type, label) {
 }
 
 /**
- * Passing network: average positions + weighted links from completed passes.
+ * Passing network: live positions + weighted links from completed passes.
  *
  * Two modes share one accumulator:
  * - `mesh` (match-long): every roster shirt is a node. Nodes are grouped into
- *   dynamic DEF / MID / FWD bands from live shape (see below) and each band
- *   is chained end to end across the pitch width, so a band of four reads as
- *   three short links instead of six crossing diagonals. Pairs with real pass
- *   history always draw their own wire on top and step up their ladder, so an
- *   overloading full-back or a dropping striker never loses his earned
- *   channel when the bands regroup.
- * - `outlet` (possession-window): each player keeps exactly one wire — his
- *   most-used teammate in his own dynamic band in the current run of
- *   possession. The window clears on a turnover, so the shape always
- *   describes the attack being watched.
+ *   dynamic DEF / MID / FWD bands from live shape (see below). Links form one
+ *   pass spine, not per-band cliques: nodes are grouped DEF → MID → FWD, then
+ *   ordered by live attacking depth (bucketed to 2 m so a back line stays one
+ *   group) and by y within the group; only consecutive nodes are connected
+ *   from the first frame — no pass is needed.
+ *   In a four-node network that is a-b, b-c, c-d and nothing else. A link
+ *   thickens when its two players pass to each other; a cross-band pair adds
+ *   weight only when the two are consecutive on the spine. The connector that
+ *   crosses a band boundary belongs to the deeper node's unit, so phase
+ *   spotlighting still reads the spine from back to front.
+ * - `outlet` (possession-window): the same depth-ordered spine, but link
+ *   weight comes from the current run of possession. The window clears on a
+ *   turnover, so strengths describe the attack being watched while the base
+ *   spine stays on screen from the first frame.
  *
  * Dynamic bands: a player's band follows his live attacking depth, not just
  * his listed role. Anchors are the live role-line means; a midfielder who
  * pushes beyond the forward line (plus a hysteresis margin) joins the attack
- * band and chains with the strikers, and dropping back returns him to the
+ * band and links with the strikers, and dropping back returns him to the
  * midfield — and eventually the defence — band. The same rule promotes and
  * demotes every line, so a formation change, an overlapping full-back or a
- * deep-lying forward regroups the webs automatically. Band switches need a
+ * deep-lying forward regroups the spine automatically. Band switches need a
  * decisive crossing (BAND_HYSTERESIS_M past the boundary) and previously
  * seen shirts hold their band inside the margin, so a winger hovering on the
  * line never flaps between webs. Inverted boundaries (scrambled shapes, lone
@@ -93,8 +97,6 @@ const WINDOW_LINK_DECAY_TAU = 90;
 
 /** Units that own a passing web. */
 export const NETWORK_UNITS = Object.freeze(['def', 'mid', 'fwd']);
-
-const BAND_RANK = Object.freeze({ def: 0, mid: 1, fwd: 2 });
 
 /**
  * Hysteresis margin in metres for dynamic band promotion/demotion. A player
@@ -241,15 +243,44 @@ function assignBands(entries, anchors, prev) {
 }
 
 /**
- * Minimal end-to-end chain for one band: members sorted across the pitch
- * width, consecutive pairs linked. With similar depths the polyline cannot
- * wrap around bodies, and the total length is the band's lateral span.
+ * Resolve one-intake-one-outtake nominations into displayed wires.
+ *
+ * Every shirt nominates at most one outtake and one intake, but several
+ * shirts can pick the same partner. Nominations win strongest-first; a loser
+ * retries its chain fallback once, then stays quiet. Mutual picks of the same
+ * wire merge into one. Deterministic: ties break on endpoint keys.
+ *
+ * `nominations` are `{ from, to, weight, fallback? }` with an optional
+ * `{ from, to }` chain fallback; returns the accepted directed edges as
+ * `{ a, b, weight }` (weight 0 for chain fallbacks).
  */
-function chainLinks(members) {
-  const sorted = members.slice().sort((a, b) => (a.y - b.y) || (a.shirt - b.shirt));
-  const edges = [];
-  for (let i = 1; i < sorted.length; i++) edges.push([sorted[i - 1].key, sorted[i].key]);
-  return edges;
+export function resolveOneOnOne(nominations) {
+  const outUsed = new Map();
+  const inUsed = new Map();
+  const seen = new Set();
+  const accepted = [];
+  const tryAdd = (a, b, weight) => {
+    if (!a || !b || a === b) return false;
+    const key = `${a}>${b}`;
+    if (seen.has(key)) return true;
+    if (outUsed.has(a) && outUsed.get(a) !== b) return false;
+    if (inUsed.has(b) && inUsed.get(b) !== a) return false;
+    outUsed.set(a, b);
+    inUsed.set(b, a);
+    seen.add(key);
+    accepted.push({ a, b, weight });
+    return true;
+  };
+  const sorted = (nominations ?? []).slice().sort((x, y) =>
+    (y.weight - x.weight) ||
+    (x.from < y.from ? -1 : x.from > y.from ? 1 : (x.to < y.to ? -1 : x.to > y.to ? 1 : 0)));
+  for (const nom of sorted) {
+    if (!nom || !nom.from || !nom.to) continue;
+    if (tryAdd(nom.from, nom.to, nom.weight ?? 0)) continue;
+    const fb = nom.fallback;
+    if (fb) tryAdd(fb.from, fb.to, 0);
+  }
+  return accepted;
 }
 
 export function createPassingNetwork() {
@@ -330,16 +361,17 @@ export function createPassingNetwork() {
    * every listed shirt becomes a node (even with zero touches). Roster
    * entries may carry the engine `role`; when any roster role maps to a
    * unit, the snapshot is unit-aware: the goalkeeper is dropped and nodes
-   * are grouped into dynamic DEF / MID / FWD bands from live shape, each
-   * tagged with its band as `unit`.
+   * are ordered by live attacking depth into one pass spine, each tagged
+   * with its dynamic DEF / MID / FWD band as `unit`.
    *
    * `mode` selects the link rule:
-   * - `'mesh'` (default) chains each band end to end across the pitch width
-   *   (minimal total length, no wrap-around) and adds a direct wire for every
-   *   pair with real pass history, so earned channels survive regroups;
-   * - `'outlet'` keeps one wire per player to his top same-band teammate in
-   *   the current possession window, so the layer reads as this attack's
-   *   shape.
+   * - `'mesh'` (default) is the match-long spine: consecutive nodes in depth
+   *   order are linked from the first frame, and passes between the pair
+   *   thicken that link. A cross-band connector takes the deeper node's
+   *   unit, so phase reads run back to front;
+   * - `'outlet'` keeps the same spine but weighs it from the current
+   *   possession window, so the layer reads as this attack's shape while the
+   *   base spine never waits for a pass.
    */
   function snapshot(topLinks = 5, team = null, roster = null, mode = 'mesh', time = null) {
     const teamFilter = team === 0 || team === 1 ? team : null;
@@ -350,8 +382,8 @@ export function createPassingNetwork() {
     const tau = outlet ? Math.max(20, meshTau * 0.5) : meshTau;
     const at = Number.isFinite(time) ? time : null;
     // Unit-aware when the caller knows roles: any roster role that maps to
-    // a unit switches the snapshot from the legacy whole-team web to three
-    // independent DEF / MID / FWD webs.
+    // a unit switches the snapshot from the legacy whole-team web to one
+    // depth-ordered pass spine over the outfield nodes.
     const unitMode = Array.isArray(roster) && roster.some((r) => r && networkUnit(r.role) !== null);
     const roleByKey = new Map();
     if (unitMode) {
@@ -425,16 +457,10 @@ export function createPassingNetwork() {
       const t = sourceTouches.get(key);
       const unit = unitMode ? (bandByKey.get(key) ?? unitForKey(key, t) ?? fallbackUnit) : null;
       if (unitMode && unit === null) return;
-      const node = t
-        ? {
-            x: t.x / Math.max(1, t.n),
-            y: t.y / Math.max(1, t.n),
-            n: t.n,
-            team: t.team,
-            shirt: t.shirt,
-            unit,
-          }
-        : { ...fallback, unit };
+      // Roster entries carry the live position, which is also what the spine
+      // orders on; a touch-only shirt falls back to its average spot. Touch
+      // count still feeds the ring/legacy involvement.
+      const node = { ...fallback, n: t ? t.n : (fallback.n ?? 0), unit };
       nodes.push(node);
       nodeByKey.set(key, node);
     }
@@ -463,89 +489,109 @@ export function createPassingNetwork() {
     }
 
     let out;
-    if (outlet) {
-      // One outgoing wire per player: his most-used teammate in his own
-      // dynamic band this window. Bands follow live shape, so the wire tracks
-      // the attack as it is, not the teamsheet.
+    let path = [];
+    if (unitMode && nodes.length > 0) {
+      // One pass spine: order every outfield node by live attacking depth,
+      // bucketed to 2 m so a back line is one group, then by y, shirt and
+      // key. Only consecutive nodes are linked. Passes count only when they
+      // join that exact adjacent pair; the connector takes the deeper
+      // node's unit so phase reads still run back to front.
+      const keyOf = (node) => `${node.team}:${node.shirt}`;
+      const depthBucket = (node) => {
+        const x = Number.isFinite(node.x) ? node.x : 0;
+        return Math.round((x * entryDir(node.team)) / 2);
+      };
+      // Unit groups first (DEF → MID → FWD), then depth then y inside each
+      // group: the spine sweeps each line and crosses to the next, which
+      // keeps the chain readable and matches the phase loop's back-to-front
+      // order. Depth buckets keep a line together; y makes the sweep stable.
+      const unitRank = { def: 0, mid: 1, fwd: 2 };
+      const rankOf = (node) => unitRank[node.unit] ?? 1;
+      const chain = [...nodes].sort((p, q) => {
+        const rp = rankOf(p);
+        const rq = rankOf(q);
+        if (rp !== rq) return rp - rq;
+        const dp = depthBucket(p);
+        const dq = depthBucket(q);
+        if (dp !== dq) return dp - dq;
+        if (p.y !== q.y) return p.y - q.y;
+        if (p.shirt !== q.shirt) return p.shirt - q.shirt;
+        const kp = keyOf(p);
+        const kq = keyOf(q);
+        return kp < kq ? -1 : kp > kq ? 1 : 0;
+      });
+      path = chain.map(keyOf);
+      out = [];
+      for (let i = 0; i + 1 < chain.length; i++) {
+        const deeper = chain[i];
+        const a = keyOf(deeper);
+        const b = keyOf(chain[i + 1]);
+        out.push({
+          a,
+          b,
+          n: weightOf(`${a}>${b}`) + weightOf(`${b}>${a}`),
+          // Cross-band connectors belong to the deeper node's unit.
+          unit: deeper.unit,
+        });
+      }
+      // Node rings read spine involvement only: cross-band passes between
+      // non-consecutive players change nothing anywhere on this layer.
+      const involvement = new Map();
+      for (const l of out) {
+        involvement.set(l.a, (involvement.get(l.a) ?? 0) + l.n);
+        involvement.set(l.b, (involvement.get(l.b) ?? 0) + l.n);
+      }
+      for (const node of nodes) node.n = involvement.get(keyOf(node)) ?? 0;
+      out.sort((x, y) => x.n - y.n);
+    } else if (outlet) {
+      // Legacy outlet for callers without engine roles: one intake and one
+      // outtake per player from the current possession window — one on one,
+      // never one on many.
       const bestOut = new Map();
+      const bestIn = new Map();
       for (const key of sourceLinks.keys()) {
         const n = weightOf(key);
-        if (n <= 0) continue;
+        if (!(n > GHOST_MAX)) continue;
         const [a, b] = key.split('>');
+        if (a === b) continue;
         const nodeA = nodeByKey.get(a);
         const nodeB = nodeByKey.get(b);
         if (!nodeA || !nodeB) continue;
-        if (unitMode && (nodeA.unit == null || nodeA.unit !== nodeB.unit)) continue;
-        const cur = bestOut.get(a);
-        if (!cur || n > cur.n) bestOut.set(a, { b, n, unit: unitMode ? nodeA.unit : null });
+        const curOut = bestOut.get(a);
+        if (!curOut || n > curOut.n) bestOut.set(a, { b, n });
+        const curIn = bestIn.get(b);
+        if (!curIn || n > curIn.n) bestIn.set(b, { a, n });
       }
+      const nominations = [];
+      for (const [a, { b, n }] of bestOut) nominations.push({ from: a, to: b, weight: n });
+      for (const [b, { a, n }] of bestIn) nominations.push({ from: a, to: b, weight: n });
       // If two players choose each other, draw one wire rather than two.
       const pairs = new Map();
-      for (const [a, { b, n, unit }] of bestOut) {
+      for (const { a, b, weight } of resolveOneOnOne(nominations)) {
         const pair = a < b ? `${a}|${b}` : `${b}|${a}`;
         const cur = pairs.get(pair);
-        if (!cur || n > cur.n) pairs.set(pair, { a, b, n, unit });
+        if (!cur || weight > cur.n) {
+          pairs.set(pair, { a, b, n: weight, unit: null });
+        }
       }
       out = [...pairs.values()].sort((x, y) => x.n - y.n);
       if (!roster || roster.length === 0) {
         out = out.slice(-Math.max(0, topLinks));
       }
     } else if (roster && roster.length > 0) {
-      // Minimal end-to-end chains per dynamic band plus every earned wire.
-      // The chain gives each band its smallest total length (a back four reads
-      // as three short links, never six crossing diagonals), and any pair with
-      // real pass history keeps its direct wire — coloured by the higher band
-      // — so earned channels survive regroups and phase changes.
+      // Legacy whole-team mesh for callers without engine roles: one
+      // undirected link per pair, zero-pass pairs included.
       const seen = new Set();
       out = [];
-      const pushLink = (ka, kb, unit) => {
-        const pair = ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
-        if (seen.has(pair)) return;
-        seen.add(pair);
-        out.push({
-          a: ka,
-          b: kb,
-          n: weightOf(`${ka}>${kb}`) + weightOf(`${kb}>${ka}`),
-          ...(unitMode ? { unit } : {}),
-        });
-      };
-      if (unitMode) {
-        // 1. Earned wires first: any pair above the ghost floor draws direct,
-        // whatever bands the two currently sit in.
-        for (let i = 0; i < nodes.length; i++) {
-          for (let j = i + 1; j < nodes.length; j++) {
-            const a = nodes[i];
-            const b = nodes[j];
-            if (a.unit == null || b.unit == null) continue;
-            const ka = `${a.team}:${a.shirt}`;
-            const kb = `${b.team}:${b.shirt}`;
-            const w = weightOf(`${ka}>${kb}`) + weightOf(`${kb}>${ka}`);
-            if (!(w > GHOST_MAX)) continue;
-            pushLink(ka, kb, BAND_RANK[a.unit] >= BAND_RANK[b.unit] ? a.unit : b.unit);
-          }
-        }
-        // 2. Chain each band end to end across the pitch width. Earned pairs
-        // already in `seen` keep their wire; the rest get the light baseline.
-        const byBand = new Map();
-        for (const n of nodes) {
-          if (n.unit == null) continue;
-          const ka = `${n.team}:${n.shirt}`;
-          const list = byBand.get(n.unit) ?? [];
-          list.push({ key: ka, y: n.y, shirt: n.shirt });
-          byBand.set(n.unit, list);
-        }
-        for (const [band, members] of byBand) {
-          for (const [ka, kb] of chainLinks(members)) pushLink(ka, kb, band);
-        }
-      } else {
-        // Legacy whole-team mesh: one undirected link per pair.
-        for (const a of nodes) {
-          for (const b of nodes) {
-            if (a === b) continue;
-            const ka = `${a.team}:${a.shirt}`;
-            const kb = `${b.team}:${b.shirt}`;
-            pushLink(ka, kb, null);
-          }
+      for (const a of nodes) {
+        for (const b of nodes) {
+          if (a === b) continue;
+          const ka = `${a.team}:${a.shirt}`;
+          const kb = `${b.team}:${b.shirt}`;
+          const pair = ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+          if (seen.has(pair)) continue;
+          seen.add(pair);
+          out.push({ a: ka, b: kb, n: weightOf(`${ka}>${kb}`) + weightOf(`${kb}>${ka}`) });
         }
       }
       out.sort((x, y) => x.n - y.n);
@@ -569,6 +615,7 @@ export function createPassingNetwork() {
     return {
       nodes,
       links: out,
+      path,
       maxTouches: nodes.reduce((m, n) => Math.max(m, n.n), 0),
       maxLink: out.reduce((m, l) => Math.max(m, l.n), 0),
       streak,

@@ -77,7 +77,7 @@ test('passing network mesh includes every roster shirt and every pair', () => {
   assert.equal(pairs.size, snap.links.length);
 });
 
-test('outlet mode keeps one wire per player in the current possession', () => {
+test('outlet mode keeps one intake and one outtake per player in the current possession', () => {
   const net = createPassingNetwork();
   const p = (x, y, shirt) => ({ x, y, team: 0, shirt });
   net.observePass(p(0, 0, 9), p(10, 0, 8));
@@ -98,14 +98,14 @@ test('outlet mode keeps one wire per player in the current possession', () => {
   // Roster 9/8/1 plus shirt 11 from the possession touches.
   assert.equal(snap.nodes.length, 4);
   assert.equal(snap.nodes.find((n) => n.shirt === 1).n, 0);
-  // 9 -> 8 is each man's top outlet, so the pair is drawn once; 11 -> 8 is
-  // the only other wire. Two wires, not the six-pair mesh.
-  assert.equal(snap.links.length, 2);
+  // 9 -> 8 is the top pairing both ways, so the pair is drawn once; 11's
+  // wires lose out because 9's single outtake and 8's single intake are both
+  // spent on each other. One wire, not the six-pair mesh.
+  assert.equal(snap.links.length, 1);
   const pair = (a, b) => [a, b].sort().join('|');
   const nineEight = snap.links.find((l) => pair(l.a, l.b) === '0:8|0:9');
   assert.equal(nineEight.n, 3);
-  const elevenEight = snap.links.find((l) => pair(l.a, l.b) === pair('0:8', '0:11'));
-  assert.equal(elevenEight.n, 1);
+  assert.ok(!snap.links.some((l) => l.a === '0:11' || l.b === '0:11'), '11 has no wire');
   assert.equal(snap.maxLink, 3);
 
   // A turnover clears the possession window, not the match-long stats.
@@ -181,12 +181,12 @@ test('network memory controls how fast old links thin', () => {
   assert.ok(weight(longMemory) > weight(shortMemory));
 });
 
-test('unit webs split defenders, midfielders and attackers and drop the keeper', () => {
+test('unit spine chains all outfield nodes and drops the keeper', () => {
   const net = createPassingNetwork();
   const p = (x, y, shirt, role) => ({ x, y, team: 0, shirt, role });
-  net.observePass(p(-30, -12, 4, 2), p(-30, 12, 5, 2));
-  net.observePass(p(-5, -8, 8, 3), p(-5, 8, 6, 3));
-  // A heavy DEF–MID pair earns its own wire on top of the chains.
+  net.observePass(p(-30, -12, 4, 2), p(-30, 12, 5, 2)); // same DEF pair
+  net.observePass(p(-5, -8, 8, 3), p(-5, 8, 6, 3)); // same MID pair
+  // Heavy DEF → MID history must not thicken a non-adjacent connector.
   for (let i = 0; i < 6; i++) net.observePass(p(-30, -12, 4, 2), p(-5, -8, 8, 3));
   const roster = [
     { team: 0, shirt: 4, x: -30, y: -12, role: 2 },
@@ -201,26 +201,29 @@ test('unit webs split defenders, midfielders and attackers and drop the keeper',
   assert.ok(snap.nodes.every((n) => n.unit === 'def' || n.unit === 'mid' || n.unit === 'fwd'));
   assert.ok(!snap.nodes.some((n) => n.shirt === 1));
   assert.equal(snap.nodes.length, 5);
-  for (const l of snap.links) {
-    assert.ok(l.unit === 'def' || l.unit === 'mid' || l.unit === 'fwd');
-    const a = snap.nodes.find((n) => `0:${n.shirt}` === l.a);
-    const b = snap.nodes.find((n) => `0:${n.shirt}` === l.b);
-    if (l.unit === 'mid' && a.unit !== b.unit) continue; // earned cross-band wire
-    assert.equal(a.unit, l.unit);
-    assert.equal(b.unit, l.unit);
-  }
-  // Two band chains (4–5, 8–6) plus the earned 4–8 wire; the lone forward
-  // stands alone until he combines.
-  assert.equal(snap.links.length, 3);
-  const earned = snap.links.filter((l) => (
-    (l.a === '0:4' && l.b === '0:8') || (l.a === '0:8' && l.b === '0:4')
-  ));
-  assert.equal(earned.length, 1);
-  assert.equal(earned[0].unit, 'mid');
-  assert.ok(earned[0].n >= 6);
+  // One chain over every outfield node, ordered by live depth then y:
+  // 4 → 5 (DEF), 5 → 8, 8 → 6 (MID), 6 → 9. Four links, no chords.
+  assert.deepEqual(snap.path, ['0:4', '0:5', '0:8', '0:6', '0:9']);
+  const pair = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  assert.equal(snap.links.length, 4);
+  assert.deepEqual(
+    new Set(snap.links.map((l) => pair(l.a, l.b))),
+    new Set([pair('0:4', '0:5'), pair('0:5', '0:8'), pair('0:8', '0:6'), pair('0:6', '0:9')]),
+  );
+  const byPair = new Map(snap.links.map((l) => [pair(l.a, l.b), l]));
+  assert.equal(byPair.get(pair('0:4', '0:5')).n, 1);
+  assert.equal(byPair.get(pair('0:8', '0:6')).n, 1);
+  assert.equal(byPair.get(pair('0:5', '0:8')).n, 0);
+  // The six DEF → MID balls join 4 and 8, which are not adjacent.
+  assert.ok(!byPair.has(pair('0:4', '0:8')), 'no chord between non-consecutive nodes');
+  // Node rings only read adjacent chain weights.
+  assert.equal(snap.nodes.find((n) => n.shirt === 4).n, 1);
+  assert.equal(snap.nodes.find((n) => n.shirt === 8).n, 1);
+  assert.equal(snap.nodes.find((n) => n.shirt === 9).n, 0);
+  assert.equal(snap.maxLink, 1);
 });
 
-test('unit mesh chains each band end to end with light baselines', () => {
+test('unit spine links consecutive nodes, not a band triangle', () => {
   const net = createPassingNetwork();
   const p = (x, y, shirt, role) => ({ x, y, team: 0, shirt, role });
   net.observePass(p(-30, -8, 4, 2), p(-30, 8, 5, 2));
@@ -230,22 +233,23 @@ test('unit mesh chains each band end to end with light baselines', () => {
     { team: 0, shirt: 5, x: -29, y: 10, role: 2 },
   ];
   const snap = net.snapshot(8, 0, roster, 'mesh');
-  // A band of three chains into two short links — never the three-pair mesh.
+  // A band of three is a chain of two, even though 2 and 5 are wide apart.
+  assert.deepEqual(snap.path, ['0:2', '0:4', '0:5']);
   assert.equal(snap.links.length, 2);
   const pair = (l) => [l.a, l.b].sort().join('|');
   const pairs = new Set(snap.links.map(pair));
-  assert.ok(pairs.has('0:2|0:4'), 'left end links its neighbour');
-  assert.ok(pairs.has('0:4|0:5'), 'middle links the right end');
-  assert.ok(!pairs.has('0:2|0:5'), 'no wrap-around diagonal');
+  assert.ok(pairs.has('0:2|0:4'));
+  assert.ok(pairs.has('0:4|0:5'));
+  assert.ok(!pairs.has('0:2|0:5'), 'the two ends of the band are not adjacent');
 });
 
-test('unit outlet keeps one same-band wire per player', () => {
+test('unit outlet keeps adjacent possession history on the chain', () => {
   const net = createPassingNetwork();
   const p = (x, y, shirt, role) => ({ x, y, team: 0, shirt, role });
   net.observePass(p(-30, -6, 4, 2), p(-28, 8, 5, 2));
   net.observePass(p(-28, 8, 5, 2), p(-30, -6, 4, 2));
   net.observePass(p(-30, -6, 4, 2), p(-28, 8, 5, 2));
-  // Heavy cross-band history must not leak into the outlet web.
+  // Heavy non-consecutive history must not leak into the outlet spine.
   for (let i = 0; i < 5; i++) net.observePass(p(-30, -6, 4, 2), p(-5, 0, 8, 3));
   const roster = [
     { team: 0, shirt: 4, x: -30, y: -6, role: 2 },
@@ -253,11 +257,51 @@ test('unit outlet keeps one same-band wire per player', () => {
     { team: 0, shirt: 8, x: -5, y: 0, role: 3 },
   ];
   const snap = net.snapshot(8, 0, roster, 'outlet');
-  assert.equal(snap.links.length, 1);
-  assert.equal(snap.links[0].unit, 'def');
+  assert.deepEqual(snap.path, ['0:4', '0:5', '0:8']);
+  assert.equal(snap.links.length, 2);
+  const pair = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const byPair = new Map(snap.links.map((l) => [pair(l.a, l.b), l]));
+  const adjacent = byPair.get(pair('0:4', '0:5'));
+  assert.equal(adjacent.unit, 'def');
+  assert.equal(adjacent.n, 3);
+  const connector = byPair.get(pair('0:5', '0:8'));
+  assert.equal(connector.unit, 'def');
+  assert.equal(connector.n, 0, 'the 4–8 window passes are not on a consecutive pair');
 });
 
-test('role changes regroup the bands without losing history', () => {
+test('cross-unit passes do not thicken non-consecutive connectors', () => {
+  const net = createPassingNetwork();
+  const p = (x, y, shirt, role) => ({ x, y, team: 0, shirt, role });
+  // 4/5 are DEF, 8/6 are MID. Both cross balls join non-adjacent nodes.
+  for (let i = 0; i < 5; i++) net.observePass(p(-30, -6, 4, 2), p(-5, -8, 8, 3));
+  for (let i = 0; i < 3; i++) net.observePass(p(-5, 8, 6, 3), p(-30, -6, 4, 2));
+  const roster = [
+    { team: 0, shirt: 4, x: -30, y: -6, role: 2 },
+    { team: 0, shirt: 5, x: -28, y: 8, role: 2 },
+    { team: 0, shirt: 8, x: -5, y: -8, role: 3 },
+    { team: 0, shirt: 6, x: -5, y: 8, role: 3 },
+  ];
+  const pair = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  for (const mode of ['mesh', 'outlet']) {
+    const snap = net.snapshot(8, 0, roster, mode);
+    // The chain is 4–5, 5–8, 8–6 from the first frame, all zero-pass.
+    assert.deepEqual(snap.path, ['0:4', '0:5', '0:8', '0:6'], mode);
+    assert.equal(snap.links.length, 3, mode);
+    assert.deepEqual(
+      new Set(snap.links.map((l) => pair(l.a, l.b))),
+      new Set([pair('0:4', '0:5'), pair('0:5', '0:8'), pair('0:8', '0:6')]),
+      mode,
+    );
+    assert.ok(snap.links.every((l) => l.n === 0), `${mode}: cross-unit passes added no weight`);
+    assert.ok(!snap.links.some((l) => pair(l.a, l.b) === pair('0:4', '0:8')), mode);
+    assert.ok(!snap.links.some((l) => pair(l.a, l.b) === pair('0:4', '0:6')), mode);
+    // Cross-unit balls on non-adjacent pairs do not grow the node rings.
+    assert.equal(snap.nodes.find((n) => n.shirt === 4).n, 0, mode);
+    assert.equal(snap.nodes.find((n) => n.shirt === 8).n, 0, mode);
+  }
+});
+
+test('role changes regroup the bands without breaking the chain', () => {
   const net = createPassingNetwork();
   const p = (x, y, shirt, role) => ({ x, y, team: 0, shirt, role });
   net.observePass(p(-30, -8, 4, 2), p(-28, 8, 8, 2));
@@ -267,26 +311,31 @@ test('role changes regroup the bands without losing history', () => {
     { team: 0, shirt: 8, x: -28, y: 8, role: 2 },
   ];
   const before = net.snapshot(8, 0, defRoster, 'mesh');
+  assert.deepEqual(before.path, ['0:4', '0:8']);
   assert.equal(before.links.length, 1);
   assert.equal(before.links[0].unit, 'def');
-  // Shirt 8 pushes into midfield: the band chain breaks, but the pair's two
-  // passes earn a cross-band wire so the history stays visible.
+  assert.equal(before.links[0].n, 2);
+  // Shirt 8 pushes into midfield: the two-node chain still connects them,
+  // but 8's band changes. The connector keeps the deeper node's unit (4).
   const midRoster = [
     { team: 0, shirt: 4, x: -30, y: -8, role: 2 },
     { team: 0, shirt: 8, x: -4, y: 2, role: 3 },
   ];
   const after = net.snapshot(8, 0, midRoster, 'mesh');
+  assert.deepEqual(after.path, ['0:4', '0:8']);
   assert.equal(after.links.length, 1);
-  assert.equal(after.links[0].unit, 'mid');
-  assert.ok(after.links[0].n > 0);
-  // Shifting back restores the band wire from retained history.
+  assert.equal(after.nodes.find((n) => n.shirt === 8).unit, 'mid');
+  assert.equal(after.links[0].unit, 'def', 'connector belongs to the deeper node');
+  // The exact pair is adjacent, so retained history still weighs the wire.
+  assert.equal(after.links[0].n, 2);
+  // Shifting back restores the band and keeps the wire.
   const restored = net.snapshot(8, 0, defRoster, 'mesh');
   assert.equal(restored.links.length, 1);
   assert.equal(restored.links[0].unit, 'def');
-  assert.ok(restored.links[0].n > 0);
+  assert.equal(restored.links[0].n, 2);
 });
 
-test('each band chains end to end in a 4-4-2, with no cross wires at baseline', () => {
+test('a 4-4-2 is one 10-node spine, back to front, with no chords', () => {
   const net = createPassingNetwork();
   const defs = [2, 3, 4, 5];
   const mids = [6, 7, 8, 9];
@@ -297,23 +346,27 @@ test('each band chains end to end in a 4-4-2, with no cross wires at baseline', 
     ...fwds.map((shirt, i) => ({ team: 0, shirt, x: 20, y: -6 + i * 12, role: 4 })),
   ];
   const snap = net.snapshot(8, 0, roster, 'mesh');
-  // 3 + 3 + 1 short chain links — never the 21-pair mesh.
-  assert.equal(snap.links.length, 3 + 3 + 1);
-  for (const fwd of fwds) {
-    const partners = snap.links
-      .filter((l) => l.a === `0:${fwd}` || l.b === `0:${fwd}`)
-      .map((l) => (l.a === `0:${fwd}` ? l.b : l.a));
-    // The strikers link each other; the midfield is a separate band.
-    assert.deepEqual(partners, fwds.filter((s) => s !== fwd).map((s) => `0:${s}`));
+  // 10 nodes -> 9 consecutive links: the back four by y, then the midfield
+  // four by y, then the two forwards by y.
+  const expected = [...defs, ...mids, ...fwds].map((s) => `0:${s}`);
+  assert.deepEqual(snap.path, expected);
+  assert.equal(snap.links.length, 9);
+  const pair = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const pairs = new Set(snap.links.map((l) => pair(l.a, l.b)));
+  for (let i = 0; i + 1 < expected.length; i++) {
+    assert.ok(pairs.has(pair(expected[i], expected[i + 1])), `${expected[i]} → ${expected[i + 1]}`);
   }
-  assert.ok(snap.links.every((l) => {
-    const au = snap.nodes.find((n) => `0:${n.shirt}` === l.a).unit;
-    const bu = snap.nodes.find((n) => `0:${n.shirt}` === l.b).unit;
-    return au === bu;
-  }), 'baseline chains never cross bands');
+  // The two full-backs on opposite wings are not directly connected.
+  assert.ok(!pairs.has(pair('0:2', '0:5')));
+  // It is a chain, so no node has more than two neighbours.
+  for (const node of snap.nodes) {
+    const key = `0:${node.shirt}`;
+    const degree = snap.links.filter((l) => l.a === key || l.b === key).length;
+    assert.ok(degree <= 2, `shirt ${node.shirt} has degree ${degree}`);
+  }
 });
 
-test('a winger who pushes up joins the attack band and chains the strikers', () => {
+test('a winger who pushes up joins the attack band later on the spine', () => {
   const net = createPassingNetwork();
   const key = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
   const pairSet = (snap) => new Set(snap.links.map((l) => key(l.a, l.b)));
@@ -325,20 +378,24 @@ test('a winger who pushes up joins the attack band and chains the strikers', () 
     { team: 0, shirt: 9, x: 20, y: -4, role: 4 },
     { team: 0, shirt: 11, x: 20, y: 6, role: 4 },
   ];
-  // Back line of the midfield: the winger chains with his fellow midfielder.
+  // Deep in midfield: shirt 7 sits next to his fellow midfielder on the spine.
   const deep = net.snapshot(8, 0, base(-5), 'mesh');
+  assert.equal(deep.nodes.find((n) => n.shirt === 7).unit, 'mid');
+  assert.equal(deep.path.indexOf('0:7'), deep.path.indexOf('0:8') + 1);
   assert.ok(pairSet(deep).has(key('0:7', '0:8')), 'winger chains in midfield when deep');
-  // High line: the same winger joins the attack band and chains the strikers.
+  // High line: the same winger joins the attack band and moves to the end of
+  // the path, where he can chain a striker.
   const high = net.snapshot(8, 0, base(26), 'mesh');
-  assert.ok(!pairSet(high).has(key('0:7', '0:8')), 'no midfield wire once promoted');
-  assert.ok(pairSet(high).has(key('0:7', '0:9')) || pairSet(high).has(key('0:7', '0:11')),
-    'promoted winger chains a striker');
-  // Tracking back returns him to the midfield band.
+  assert.equal(high.nodes.find((n) => n.shirt === 7).unit, 'fwd');
+  assert.equal(high.path[high.path.length - 1], '0:7', 'promoted winger is the tip');
+  assert.ok(pairSet(high).has(key('0:7', '0:11')), 'promoted winger chains a striker');
+  // Tracking back returns him to the midfield band and the middle of the path.
   const back = net.snapshot(8, 0, base(-5), 'mesh');
+  assert.equal(back.nodes.find((n) => n.shirt === 7).unit, 'mid');
   assert.ok(pairSet(back).has(key('0:7', '0:8')));
 });
 
-test('a dropping midfielder joins the defence band', () => {
+test('a dropping midfielder joins the defence band earlier on the spine', () => {
   const net = createPassingNetwork();
   const key = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
   const pairSet = (snap) => new Set(snap.links.map((l) => key(l.a, l.b)));
@@ -350,10 +407,16 @@ test('a dropping midfielder joins the defence band', () => {
     { team: 0, shirt: 10, x: -5, y: 12, role: 3 },
   ];
   const held = net.snapshot(8, 0, base(-5, 0), 'mesh');
+  const held6 = held.nodes.find((n) => n.shirt === 6);
+  assert.equal(held6.unit, 'mid');
+  assert.ok(held.path.indexOf('0:6') > held.path.indexOf('0:7'), 'midfielder sits among the midfielders');
   assert.ok(pairSet(held).has(key('0:6', '0:7')), 'midfielder chains midfield when held');
   assert.ok(pairSet(held).has(key('0:6', '0:10')));
-  // Tracking back to full-back territory puts him on the defensive chain.
+  // Tracking back to full-back territory puts him at the back of the chain.
   const dropped = net.snapshot(8, 0, base(-32, 20), 'mesh');
+  const dropped6 = dropped.nodes.find((n) => n.shirt === 6);
+  assert.equal(dropped6.unit, 'def');
+  assert.equal(dropped.path[0], '0:6', 'dropped midfielder is deepest');
   assert.ok(!pairSet(dropped).has(key('0:6', '0:7')), 'no midfield wire once dropped');
   assert.ok(pairSet(dropped).has(key('0:5', '0:6')) || pairSet(dropped).has(key('0:4', '0:6')),
     'deep midfielder chains the back line');
@@ -361,8 +424,6 @@ test('a dropping midfielder joins the defence band', () => {
 
 test('band hysteresis holds a shirt hovering on the line', () => {
   const net = createPassingNetwork();
-  const key = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
-  const pairSet = (snap) => new Set(snap.links.map((l) => key(l.a, l.b)));
   const base = (x7) => [
     { team: 0, shirt: 4, x: -30, y: -14, role: 2 },
     { team: 0, shirt: 5, x: -30, y: 12, role: 2 },
@@ -371,16 +432,17 @@ test('band hysteresis holds a shirt hovering on the line', () => {
     { team: 0, shirt: 9, x: 20, y: -4, role: 4 },
     { team: 0, shirt: 11, x: 20, y: 6, role: 4 },
   ];
-  const has7 = (snap) => pairSet(snap).has(key('0:7', '0:9')) || pairSet(snap).has(key('0:7', '0:11'));
+  const bandOf7 = (snap) => snap.nodes.find((n) => n.shirt === 7).unit;
   // Anchors: midfield pair + forward line → b2 ≈ 11–13. A winger 2 m short
   // of the margin stays midfield; 3 m past it promotes.
   const near = net.snapshot(8, 0, base(8.5), 'mesh');
-  assert.ok(!has7(near));
+  assert.equal(bandOf7(near), 'mid');
   const over = net.snapshot(8, 0, base(16), 'mesh');
-  assert.ok(has7(over));
+  assert.equal(bandOf7(over), 'fwd');
+  assert.equal(over.path.indexOf('0:7'), over.path.indexOf('0:8') + 1, 'promoted winger moves forward');
   // A 1 m wobble back does not demote him again.
   const wobble = net.snapshot(8, 0, base(15), 'mesh');
-  assert.ok(has7(wobble));
+  assert.equal(bandOf7(wobble), 'fwd');
 });
 
 test('a scrambled shape falls back to listed roles', () => {
@@ -399,29 +461,42 @@ test('a scrambled shape falls back to listed roles', () => {
   assert.equal(byKey.get('0:9'), 'fwd');
 });
 
-test('a lone forward stands alone until he combines', () => {
+test('a lone forward is the chain endpoint until a forward partner arrives', () => {
   const net = createPassingNetwork();
   const p = (x, y, shirt, role) => ({ x, y, team: 0, shirt, role });
   const roster = [
-    ...[2, 3, 4, 5].map((shirt, i) => ({ team: 0, shirt, x: -30, y: -18 + i * 12, role: 2 })),
-    ...[6, 7, 8, 10, 11].map((shirt, i) => ({ team: 0, shirt, x: -5, y: -20 + i * 10, role: 3 })),
+    ...[4, 5].map((shirt, i) => ({ team: 0, shirt, x: -30, y: -8 + i * 16, role: 2 })),
+    ...[6, 8, 10].map((shirt, i) => ({ team: 0, shirt, x: -5, y: -16 + i * 16, role: 3 })),
     { team: 0, shirt: 9, x: 22, y: 0, role: 4 },
   ];
+  const pair = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
   const quiet = net.snapshot(8, 0, roster, 'mesh');
-  const strikerLinks = quiet.links.filter((l) => l.a === '0:9' || l.b === '0:9');
-  assert.equal(strikerLinks.length, 0);
-  assert.equal(quiet.links.length, 3 + 4);
-  // Three balls into feet earn his thread to the ten, whatever the bands say.
+  assert.equal(quiet.links.length, 5); // DEF 1 + MID 2 + the connector
+  assert.equal(quiet.path[quiet.path.length - 1], '0:9', 'lone forward is the tip');
+  const connector = quiet.links.find((l) => pair(l.a, l.b) === pair('0:9', '0:10'));
+  assert.ok(connector, 'the forward hangs off the last midfielder');
+  assert.equal(connector.n, 0);
+  assert.equal(quiet.links.filter((l) => l.a === '0:9' || l.b === '0:9').length, 1);
+  // Three balls from midfield into his feet thicken that same connector, but
+  // do not create a forward-band partner.
   for (let i = 0; i < 3; i++) net.observePass(p(-5, 0, 10, 3), p(22, 0, 9, 4));
+  const fed = net.snapshot(8, 0, roster, 'mesh');
+  assert.equal(fed.links.filter((l) => l.a === '0:9' || l.b === '0:9').length, 1);
+  const fedConnector = fed.links.find((l) => pair(l.a, l.b) === pair('0:9', '0:10'));
+  assert.equal(fedConnector.n, 3);
+  assert.equal(fedConnector.unit, 'mid', 'connector keeps the deeper midfielder unit');
+  // A second forward joins the line; their own passes thicken the FWD link.
+  roster.push({ team: 0, shirt: 11, x: 20, y: 4, role: 4 });
+  for (let i = 0; i < 3; i++) net.observePass(p(22, 0, 9, 4), p(20, 4, 11, 4));
   const busy = net.snapshot(8, 0, roster, 'mesh');
   const earned = busy.links.filter((l) =>
-    (l.a === '0:9' && l.b === '0:10') || (l.a === '0:10' && l.b === '0:9'));
+    (l.a === '0:9' && l.b === '0:11') || (l.a === '0:11' && l.b === '0:9'));
   assert.equal(earned.length, 1);
   assert.equal(earned[0].unit, 'fwd');
   assert.equal(earned[0].n, 3);
 });
 
-test('a mid-match formation change regroups the webs and keeps history', () => {
+test('a mid-match formation change regroups the spine and keeps history', () => {
   const net = createPassingNetwork();
   const p = (x, y, shirt, role) => ({ x, y, team: 0, shirt, role });
   // 4-4-2: the wide midfielder feeds the striker three times.
@@ -431,19 +506,70 @@ test('a mid-match formation change regroups the webs and keeps history', () => {
     { team: 0, shirt: 9, x: 20, y: 0, role: 4 },
   ];
   const before = net.snapshot(8, 0, flat, 'mesh');
+  // Two nodes are always one chain link. Before the shift the deeper node is
+  // a midfielder, so the connector carries the MID unit.
+  assert.deepEqual(before.path, ['0:7', '0:9']);
   assert.equal(before.links.length, 1);
-  assert.equal(before.links[0].unit, 'fwd'); // attack bridge
+  assert.equal(before.links[0].unit, 'mid');
   assert.equal(before.links[0].n, 3);
-  // 4-3-3 style shift: shirt 7 pushes up front. The same pair regroups from
-  // a bridge into the forward web with its three passes intact.
+  // 4-3-3 style shift: shirt 7 pushes up front. Both now sit in the FWD band
+  // and the connector moves to the forward unit; retained exchanges weigh it.
   const attacking = [
     { team: 0, shirt: 7, x: 15, y: 10, role: 4 },
     { team: 0, shirt: 9, x: 20, y: 0, role: 4 },
   ];
   const after = net.snapshot(8, 0, attacking, 'mesh');
+  assert.deepEqual(after.path, ['0:7', '0:9']);
   assert.equal(after.links.length, 1);
+  assert.equal(after.nodes.find((n) => n.shirt === 7).unit, 'fwd');
+  assert.equal(after.nodes.find((n) => n.shirt === 9).unit, 'fwd');
   assert.equal(after.links[0].unit, 'fwd');
   assert.equal(after.links[0].n, 3);
+});
+
+test('a four-node roster is exactly the a-b, b-c, c-d chain', () => {
+  const net = createPassingNetwork();
+  const roster = [
+    { team: 0, shirt: 4, x: -30, y: -10, role: 2 },
+    { team: 0, shirt: 5, x: -20, y: 10, role: 2 },
+    { team: 0, shirt: 8, x: 0, y: 0, role: 3 },
+    { team: 0, shirt: 9, x: 20, y: 0, role: 4 },
+  ];
+  const snap = net.snapshot(8, 0, roster, 'mesh');
+  assert.deepEqual(snap.path, ['0:4', '0:5', '0:8', '0:9']);
+  const pair = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const pairs = new Set(snap.links.map((l) => pair(l.a, l.b)));
+  assert.equal(snap.links.length, 3);
+  assert.deepEqual(pairs, new Set([
+    pair('0:4', '0:5'), pair('0:5', '0:8'), pair('0:8', '0:9'),
+  ]));
+  // No a-c / a-d / b-d chords.
+  assert.ok(!pairs.has(pair('0:4', '0:8')));
+  assert.ok(!pairs.has(pair('0:4', '0:9')));
+  assert.ok(!pairs.has(pair('0:5', '0:9')));
+  // Every wire joins two names that are adjacent in the returned path.
+  for (const l of snap.links) {
+    const ia = snap.path.indexOf(l.a);
+    const ib = snap.path.indexOf(l.b);
+    assert.equal(Math.abs(ia - ib), 1);
+  }
+});
+
+test('a cross-band connector takes the deeper node unit', () => {
+  const net = createPassingNetwork();
+  const roster = [
+    { team: 0, shirt: 4, x: -20, y: -8, role: 2 },
+    { team: 0, shirt: 8, x: 0, y: 0, role: 3 },
+    { team: 0, shirt: 9, x: 25, y: 8, role: 4 },
+  ];
+  const snap = net.snapshot(8, 0, roster, 'mesh');
+  assert.deepEqual(snap.path, ['0:4', '0:8', '0:9']);
+  const pair = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const byPair = new Map(snap.links.map((l) => [pair(l.a, l.b), l]));
+  // DEF → MID belongs to the defender, MID → FWD to the midfielder; each
+  // connector reads from the deeper (earlier) node, never the receiver.
+  assert.equal(byPair.get(pair('0:4', '0:8')).unit, 'def');
+  assert.equal(byPair.get(pair('0:8', '0:9')).unit, 'mid');
 });
 
 test('networkLevel steps up each unit ladder and ghosts near-zero weights', () => {

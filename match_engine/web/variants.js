@@ -7,20 +7,20 @@ export const VARIANTS = Object.freeze({
   ]),
   passLanes: Object.freeze([
     Object.freeze({ id: 'classic', label: 'Classic bands' }),
-    Object.freeze({ id: 'pulse-free', label: 'No glowing dots' }),
     Object.freeze({ id: 'corridor', label: 'Corridor + target chips' }),
     Object.freeze({ id: 'ghost-trail', label: 'Ghost trail' }),
   ]),
   runChannels: Object.freeze([
     Object.freeze({ id: 'classic', label: 'Arrows (legacy)' }),
+    Object.freeze({ id: 'arrows', label: 'Team arrows' }),
     Object.freeze({ id: 'lanes', label: 'Lanes, no arrows' }),
     Object.freeze({ id: 'heat-landing', label: 'Landing blobs' }),
     Object.freeze({ id: 'ghosts', label: 'Player trails' }),
     Object.freeze({ id: 'minimal', label: 'Thin trace' }),
   ]),
   network: Object.freeze([
-    Object.freeze({ id: 'outlet', label: 'Unit outlet' }),
-    Object.freeze({ id: 'mesh', label: 'Unit webs' }),
+    Object.freeze({ id: 'outlet', label: 'Possession spine' }),
+    Object.freeze({ id: 'mesh', label: 'Match spine' }),
   ]),
   heatmap: Object.freeze([
     Object.freeze({ id: 'raster', label: 'Raster' }),
@@ -29,6 +29,10 @@ export const VARIANTS = Object.freeze({
   analysis: Object.freeze([
     Object.freeze({ id: 'classic', label: 'Classic' }),
     Object.freeze({ id: 'minimal', label: 'Minimal' }),
+  ]),
+  ballTrail: Object.freeze([
+    Object.freeze({ id: 'white', label: 'White' }),
+    Object.freeze({ id: 'team', label: 'Team colour' }),
   ]),
   carrierRing: Object.freeze([
     Object.freeze({ id: 'comet', label: 'Comet gradient' }),
@@ -44,14 +48,16 @@ export const VARIANTS = Object.freeze({
 });
 
 const STORAGE_PREFIX = 'gev.variant.';
-// Recommended defaults: the softened cone, the labeled pass corridor and the
-// arrow-free run lane. Classic remains one click away in the lab.
+// Recommended defaults: the softened cone, the labeled pass corridor, simple
+// team-colour run arrows and the white ball trail. Classics remain one click
+// away in the lab.
 const DEFAULTS = Object.freeze({
   visionCone: 'soft-wedge',
   network: 'mesh',
   heatmap: 'raster',
   passLanes: 'corridor',
-  runChannels: 'lanes',
+  runChannels: 'arrows',
+  ballTrail: 'white',
   carrierRing: 'comet',
   field: 'figma',
 });

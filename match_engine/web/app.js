@@ -23,12 +23,14 @@ import {
   drawAttackChannels,
   drawAttackLanes,
   drawCelebrationFx,
+  drawDribbleZone,
   drawEventFx,
   drawFrozenFrame,
   drawHeatmap,
   drawInterceptField,
   drawOffsideLine,
   drawPassingNetwork,
+  drawRunSpaceLane,
   drawSubstitutionFx,
   drawTeamShapes,
   drawVisionCone,
@@ -38,15 +40,15 @@ import {
 import { createSubstitutionTracker } from './transitions.js';
 import { createCelebrationTracker, createFxTracker } from './sequences.js';
 import { createMomentumTracker, createPassingNetwork, rowValue, seqNumber } from './graphs.js';
-import { createHeatmap } from './heatmap.js';
-import { createDribbleIndex, formatClock, zoneOf } from './dribbles.js';
-import { drawDribbleLayer } from './dribbleOverlay.js';
-import { createPlayerPanel } from './playerPanel.js';
+import { createHeatmap, createPlayerHeatStore } from './heatmap.js';
+import { createMatchIndex, formatClock } from './matchIndex.js';
 import { createAttackLaneTracker } from './attackLanes.js';
 import { createAttackChannelTracker } from './attackChannels.js';
+import { createDribbleZoneTracker, dribbleZoneGeometry } from './dribbleZone.js';
 import { INTERCEPT, computeInterceptField } from './intercept.js';
 import { createInterceptGL } from './interceptGL.js';
 import { createTeamShapeTracker, teamShapeGeometry } from './teamShape.js';
+import { createNetworkPhase } from './networkPhase.js';
 import { createMinimap } from './minimap.js';
 import { createHighlightTracker } from './highlights.js';
 import { createClipRecorder } from './replay3d/clipStore.js';
@@ -115,6 +117,7 @@ const els = {
   browse: document.getElementById('browse'),
   shuffle: document.getElementById('shuffle-effects'),
   interceptHold: document.getElementById('intercept-hold'),
+  playerHeatSelect: document.getElementById('player-heat'),
   filelist: document.getElementById('filelist'),
   matchList: document.getElementById('match-list'),
   matchInfo: document.getElementById('match-info'),
@@ -122,13 +125,10 @@ const els = {
   awayName: document.getElementById('awayname'),
   analysisTeam: document.getElementById('analysis-team'),
   analysisTeamLabel: document.getElementById('analysis-team-label'),
-  playerContext: document.getElementById('player-context'),
   stage: document.getElementById('stage'),
   zoom: document.getElementById('zoom'),
   zoomval: document.getElementById('zoomval'),
   resetView: document.getElementById('reset-view'),
-  zoneAlpha: document.getElementById('zone-alpha'),
-  zoneAlphaVal: document.getElementById('zone-alphaval'),
   laneHold: document.getElementById('lane-hold'),
   laneHoldVal: document.getElementById('lane-holdval'),
   networkDecay: document.getElementById('network-decay'),
@@ -186,61 +186,28 @@ const storedPreset = readStoredPreset();
 if (storedPreset) applyPreset(storedPreset, { silent: true });
 else applyPreset('tactical', { silent: true });
 
-// ── Dribble analysis: index, panel and pitch interaction state ─
-// The index is a whole-match, seek-safe snapshot built once per load; the
-// panel renders from it and reports intent (seek / selection) outward.
-let dribbleIndex = null;
-let zoneAlpha = 0.55;
+// ── Match index: roster names + replay3d event source ──
+// Built once per load from the engine's analysis log. Hover labels and the
+// 3D theatre's feed read from it. (The old 12-zone dribble layer and its
+// panel were removed; the live dribble-gap triangle needs no index.)
+let matchIndex = null;
 let hoveredPlayer = null; // { team, shirt } of the body under the cursor
-let hoverZone = null; // zone under the cursor while the layer is visible
 let hoveredLaneTargetKey = '';
 let lastReadout = '';
 let panning = null; // { x, y, panX, panY, moved } during a drag
 
-const dribblePanel = createPlayerPanel(document.getElementById('player-panel'), {
-  /** Timeline strip: jump the sim to a dribble's match clock and pause. */
-  onSeek: (matchSecs, dribble) => {
-    seekTo(matchSecs, `Jumped to ${formatClock(dribble ? dribble.t : matchSecs)} — paused to inspect.`);
-    playing = false;
-    els.playpause.textContent = '▶ Play';
-  },
-  onSelection: (selection) => {
-    if (!selection) hidePlayerMenu();
-  },
-  onToggleZones: () => {
-    effects.setEnabled('dribbles', true);
-    syncEffectButtons();
-    clearPresetState();
-    setStatus('Dribble zones shown — click a zone on the pitch to filter the panel.');
-  },
-  onHorizonChange: (mode) => syncHorizonButtons(mode),
-  status: setStatus,
-});
-
-// The stats-window toggle under the pitch mirrors the panel's own control:
-// one mode, two places to reach it.
-const horizonButtons = [...document.querySelectorAll('[data-horizon]')];
-function syncHorizonButtons(mode) {
-  for (const button of horizonButtons) {
-    button.setAttribute('aria-pressed', String(button.dataset.horizon === mode));
-  }
-}
-for (const button of horizonButtons) {
-  button.addEventListener('click', () => dribblePanel?.setHorizonMode(button.dataset.horizon));
-}
-syncHorizonButtons(dribblePanel?.horizonMode ?? 'sofar');
-
 /** Whole-match analysis log for the freshly loaded match (schema v1). */
-function buildDribbleIndex() {
-  dribbleIndex = null;
+function buildMatchIndex() {
+  matchIndex = null;
+  rebuildPlayerHeatOptions();
   if (typeof engine?.get_analysis_json !== 'function') return;
   try {
-    dribbleIndex = createDribbleIndex(JSON.parse(engine.get_analysis_json()));
-    dribblePanel?.setIndex(dribbleIndex, 0);
+    matchIndex = createMatchIndex(JSON.parse(engine.get_analysis_json()));
   } catch (e) {
-    dribbleIndex = null;
-    console.warn('Dribble analysis unavailable:', e);
+    matchIndex = null;
+    console.warn('Match index unavailable:', e);
   }
+  rebuildPlayerHeatOptions();
 }
 
 // ── World → screen ─────────────────────────────────────────────
@@ -565,22 +532,33 @@ const highlighter = createHighlightTracker(
 // 10 Hz, so the experiment never seeks or re-simulates the engine.
 const REPLAY_TEAM_COLORS = ['#52B4F5', '#C861D1'];
 const replayRecorder = createClipRecorder({ preSecs: 15, postSecs: 15 });
-const replay3d = createReplay3D({ recorder: replayRecorder, getIndex: () => dribbleIndex });
+const replay3d = createReplay3D({ recorder: replayRecorder, getIndex: () => matchIndex });
 let offsideX = NaN;
 let offsideAlpha = 0;
 let offsideVisible = false;
 let offsideHold = 0;
+let offsideAnimT = 0;
+let offsideExitT = 0;
 const OFFSIDE_SMOOTH_TAU = 0.35;
 const OFFSIDE_FADE_TAU = 0.25;
 const OFFSIDE_DWELL = 0.5;
+const OFFSIDE_FAST_TAU = 0.1; // entrance tracking until the line arrives
+const OFFSIDE_TRAVEL = 0.6; // seconds of fast travel from the centre line
+const OFFSIDE_GROW = 0.6; // seconds to unfold to full height (with the travel)
+const OFFSIDE_SHRINK = 0.35; // seconds to fold back to a point on exit
 const substitutions = createSubstitutionTracker();
 const celebrations = createCelebrationTracker();
 const fx = createFxTracker();
 const momentum = createMomentumTracker();
 const passingNet = createPassingNetwork();
 const networkFade = createNetworkFade();
+const networkPhase = createNetworkPhase();
+let lastNetPhase = null;
+let lastNetPossession = -1;
 const attackLanesFx = createAttackLaneTracker();
 const attackChannelsFx = createAttackChannelTracker();
+const dribbleZoneFx = createDribbleZoneTracker();
+let lastDribbleZone = null;
 const teamShapesFx = createTeamShapeTracker();
 let interceptField = null;
 let lastInterceptCompute = -Infinity;
@@ -597,6 +575,7 @@ const LAYER_LABELS = Object.freeze({
   network: 'Passing network',
   heatmap: 'Heatmap',
   analysis: 'Analysis',
+  ballTrail: 'Ball trail',
   carrierRing: 'Possession ring',
   field: 'Field',
 });
@@ -606,21 +585,23 @@ const VARIANT_HINTS = Object.freeze({
   'visionCone:soft-wedge': 'Softer wedge and a faint long field; no sightlines.',
   'visionCone:spotlight': 'Local pool of attention around the carrier only.',
   'visionCone:minimal': 'Outline and facing ray only; no wash.',
-  'passLanes:classic': 'Original four bands with pass-probability pulses.',
-  'passLanes:pulse-free': 'Same bands, no travelling glow dots.',
-  'passLanes:corridor': 'Dashed corridor plus a target chip with shirt and completion %.',
-  'passLanes:ghost-trail': 'Bands with fading trailing echoes and no dots.',
+  'passLanes:classic': 'Best-conversion lane with a bright core; the rest dim.',
+  'passLanes:corridor': 'Best lane plus a target chip with shirt and completion %.',
+  'passLanes:ghost-trail': 'Best lane with fading trailing echoes.',
   'runChannels:classic': 'Curved run arrows with gold landings.',
+  'runChannels:arrows': 'The best two runs, bright and dimmer, each with its full landing lane.',
   'runChannels:lanes': 'Wide run corridors with no arrowheads.',
   'runChannels:heat-landing': 'Only the landing zone glows; no run path.',
   'runChannels:ghosts': 'Dotted trace plus fading arrival echoes.',
   'runChannels:minimal': 'Thin trace without arrowheads or landing wash.',
-  'network:outlet': 'One strongest same-unit outlet wire per player in this possession (DEF teal, MID violet, ATT rose).',
-  'network:mesh': 'Dynamic DEF / MID / FWD bands chained end to end, with tiered strength; pairs that combine earn stronger wires.',
+  'network:outlet': 'One always-on depth-ordered pass spine, weighted by this possession; phases cycle DEF → MID → FWD → all.',
+  'network:mesh': 'One always-on depth-ordered pass spine, weighted by match-long consecutive passes; phases cycle DEF → MID → FWD → all.',
   'heatmap:raster': 'Smoothed density raster.',
   'heatmap:hexbin': 'Hexagonal density bins.',
   'analysis:classic': 'Carrier ring, threat label, press ring and hull.',
   'analysis:minimal': 'Carrier ring and hull without threat text or press ring.',
+  'ballTrail:white': 'Soft white streak behind the moving ball.',
+  'ballTrail:team': 'Streak tinted in the carrier team colour (lab only).',
   'carrierRing:comet': 'One blended team-colour conic band spinning around the carrier.',
   'carrierRing:duo': 'Team-colour tapered arcs counter-spinning with a bright cross.',
   'carrierRing:dotted': 'Rotating dotted ring in the team colour (lab only).',
@@ -709,12 +690,14 @@ if (els.labToggle) {
   });
 }
 
-// Player-only heatmap (minimap).
-const playerHeat = createHeatmap();
-let chosenPlayerShirt = null;
-let playerHeatTimer = 0;
-let lastPlayerHeatTeam = -1;
-let lastPlayerHeatSample = -Infinity;
+// Player-only heatmaps: one cumulative grid per (team, shirt), sampled with
+// the team heat. `playerHeatFocus` isolates one player on the main pitch; the
+// minimap rotates through individuals while nothing is focused.
+const playerHeats = createPlayerHeatStore();
+let playerHeatFocus = null; // { team, shirt } or null for the team wash
+let minimapPlayerPick = null; // { team, shirt } rotating minimap subject
+let minimapPlayerTimer = 0;
+let lastMinimapPlayerTeam = -1;
 // Live overlays: sample the geometry at 10 Hz, resolve endpoints every frame.
 let lastLaneCompute = -Infinity;
 let lastAttackLanes = { active: false, lanes: [], bestPass: null };
@@ -778,11 +761,17 @@ function resetSequenceCursor() {
 function resetOverlayState() {
   heat[0].reset();
   heat[1].reset();
+  playerHeats.reset();
+  minimapPlayerPick = null;
+  minimapPlayerTimer = 0;
+  lastMinimapPlayerTeam = -1;
   lastHeatSample = -Infinity;
   offsideX = NaN;
   offsideAlpha = 0;
   offsideVisible = false;
   offsideHold = 0;
+  offsideAnimT = 0;
+  offsideExitT = 0;
   const possession = typeof engine?.get_possession_team === 'function'
     ? engine.get_possession_team()
     : -1;
@@ -796,14 +785,17 @@ function resetOverlayState() {
   playerRoles = [];
   formations = ['—', '—'];
   networkFade.reset();
+  networkPhase.reset();
+  dribbleZoneFx.reset();
   teamShapesFx.reset();
   interceptField = null;
   lastInterceptCompute = -Infinity;
   interceptAlpha = 0;
   ballMotionSample = null;
+  lastNetPossession = -1;
 }
 
-/** Accumulate both teams' positions at most every 0.25 s of match time. */
+/** Accumulate team and per-player positions at most every 0.25 s of match time. */
 function sampleHeat(players, simTime) {
   if (simTime - lastHeatSample < HEAT_SAMPLE_DT) return;
   lastHeatSample = simTime;
@@ -815,50 +807,122 @@ function sampleHeat(players, simTime) {
   }
   heat[0].sample(home);
   heat[1].sample(away);
+  playerHeats.sampleAll(players);
 }
 
-/** Sample a single randomly chosen player's positions into playerHeat. */
-function samplePlayerHeat(players, simTime) {
-  // Reset when followed team changes
-  if (lastPlayerHeatTeam !== displayTeam) {
-    lastPlayerHeatTeam = displayTeam;
-    chosenPlayerShirt = null;
-    playerHeat.reset();
-    playerHeatTimer = simTime;
+/** Label for a focused body: roster name when known, else the shirt. */
+function playerHeatLabel(team, shirt) {
+  const entry = matchIndex ? matchIndex.playerByKey(team, shirt) : null;
+  if (entry && entry.name) return `${entry.name} · #${shirt}`;
+  return `#${shirt}`;
+}
+
+/**
+ * Isolate one player's heatmap on the main pitch, or null for the team wash.
+ * A focused player without a grid yet (bench, pre-kickoff) simply draws
+ * nothing until his first sample lands.
+ */
+function setPlayerHeatFocus(team, shirt) {
+  if (team === null || team === undefined || shirt === null || shirt === undefined) {
+    playerHeatFocus = null;
+  } else {
+    playerHeatFocus = { team, shirt };
   }
-  if (chosenPlayerShirt === null) {
-    // pick a random outfield player from the followed team
-    const teamPlayers = players.filter((p) => p.team === displayTeam);
-    if (teamPlayers.length === 0) return;
-    const pick = teamPlayers[Math.floor(Math.random() * teamPlayers.length)];
-    chosenPlayerShirt = pick.shirt;
-    playerHeat.reset();
-    playerHeatTimer = simTime;
+  syncPlayerHeatSelect();
+  if (playerHeatFocus) {
+    const grid = playerHeats.get(team, shirt);
+    const label = playerHeatLabel(team, shirt);
+    setStatus(grid && grid.max > 0
+      ? `Player heat: ${label}.`
+      : `Player heat: ${label} — no touches recorded yet.`);
+  } else {
+    setStatus('Player heat cleared — team heat.');
   }
-  // rotate chosen player every ~45s of sim time
-  if (simTime - playerHeatTimer > 45) {
-    const teamPlayers = players.filter((p) => p.team === displayTeam);
-    if (teamPlayers.length > 0) {
-      const pick = teamPlayers[Math.floor(Math.random() * teamPlayers.length)];
-      chosenPlayerShirt = pick.shirt;
-      playerHeat.reset();
+}
+
+/** Rebuild the focus picker from the fresh roster (called per match load). */
+function rebuildPlayerHeatOptions() {
+  const select = els.playerHeatSelect;
+  if (!select) return;
+  playerHeatFocus = null;
+  select.innerHTML = '';
+  const teamOpt = document.createElement('option');
+  teamOpt.value = '';
+  teamOpt.textContent = 'Team heat';
+  select.appendChild(teamOpt);
+  if (!matchIndex) {
+    select.disabled = true;
+    return;
+  }
+  select.disabled = false;
+  const names = [els.homeName.textContent || 'Home', els.awayName.textContent || 'Away'];
+  for (const team of [0, 1]) {
+    const group = document.createElement('optgroup');
+    group.label = names[team];
+    for (const entry of matchIndex.rosterFor(team)) {
+      if (!entry || !Number.isFinite(entry.shirt) || entry.shirt <= 0) continue;
+      const opt = document.createElement('option');
+      opt.value = `${team}:${entry.shirt}`;
+      opt.textContent = entry.name ? `#${entry.shirt} ${entry.name}` : `#${entry.shirt}`;
+      group.appendChild(opt);
     }
-    playerHeatTimer = simTime;
+    if (group.children.length > 0) select.appendChild(group);
   }
-  // expose to minimap data
-  if (minimap && minimap.data) {
-    minimap.data.playerHeat = playerHeat;
-    minimap.data.chosenPlayerShirt = chosenPlayerShirt;
+  syncPlayerHeatSelect();
+}
+
+/** Reflect click-to-isolate in the picker (and the focus state on the pill). */
+function syncPlayerHeatSelect() {
+  const select = els.playerHeatSelect;
+  if (!select) return;
+  select.value = playerHeatFocus ? `${playerHeatFocus.team}:${playerHeatFocus.shirt}` : '';
+  select.classList.toggle('is-focused', Boolean(playerHeatFocus));
+}
+
+/**
+ * Point the minimap's player-heat variation at the focused player, or rotate
+ * a random subject from the followed team every ~45 s while unfocused. Grids
+ * come from the store, so rotation never resets accumulated heat.
+ */
+function updateMinimapPlayer(players, simTime) {
+  if (!minimap || !minimap.data) return;
+  if (playerHeatFocus) {
+    minimapPlayerPick = { ...playerHeatFocus };
+    minimapPlayerTimer = simTime;
+    lastMinimapPlayerTeam = playerHeatFocus.team;
+  } else {
+    if (lastMinimapPlayerTeam !== displayTeam) {
+      lastMinimapPlayerTeam = displayTeam;
+      minimapPlayerPick = null;
+      minimapPlayerTimer = simTime;
+    }
+    const pick = minimapPlayerPick;
+    const alive = pick && players.some((p) => p.team === pick.team && p.shirt === pick.shirt);
+    if (!alive) minimapPlayerPick = null;
+    if (!minimapPlayerPick || simTime - minimapPlayerTimer > 45) {
+      const squad = players.filter((p) => p.team === displayTeam);
+      minimapPlayerPick = squad.length > 0
+        ? { team: displayTeam, shirt: squad[Math.floor(Math.random() * squad.length)].shirt }
+        : null;
+      minimapPlayerTimer = simTime;
+    }
   }
-  if (simTime - lastPlayerHeatSample < HEAT_SAMPLE_DT) return;
-  lastPlayerHeatSample = simTime;
-  const chosen = players.find((p) => p.team === displayTeam && p.shirt === chosenPlayerShirt);
-  if (chosen) playerHeat.sample([chosen]);
-  else if (chosenPlayerShirt !== null) {
-    // Substituted or sent off: pick a fresh subject on the next sample.
-    chosenPlayerShirt = null;
-    playerHeat.reset();
-  }
+  const pick = minimapPlayerPick;
+  minimap.data.playerHeat = pick ? playerHeats.get(pick.team, pick.shirt) : null;
+  minimap.data.chosenPlayerShirt = pick ? pick.shirt : null;
+  minimap.data.chosenPlayerLabel = pick ? playerHeatLabel(pick.team, pick.shirt) : null;
+}
+
+if (els.playerHeatSelect) {
+  els.playerHeatSelect.addEventListener('change', () => {
+    const value = els.playerHeatSelect.value;
+    if (!value) {
+      setPlayerHeatFocus(null, null);
+      return;
+    }
+    const [team, shirt] = value.split(':').map(Number);
+    if (team === 0 || team === 1) setPlayerHeatFocus(team, shirt);
+  });
 }
 
 /** Follow possession with hysteresis and a short crossfade. */
@@ -874,7 +938,7 @@ function updateFollowedTeam(possessionTeam, dt) {
             time: typeof engine?.get_sim_time === 'function' ? engine.get_sim_time() : 0,
             team: displayTeam,
             ball: lastBall ? { x: lastBall.x, y: lastBall.y } : null,
-            players: lastPlayers.map((p) => ({ x: p.x, y: p.y, team: p.team, shirt: p.shirt })),
+            players: lastPlayers.map((p) => ({ x: p.x, y: p.y, team: p.team, shirt: p.shirt, role: p.role })),
             lanes: lastRenderedLanes.map((lane) => ({ ...lane })),
             vision: lastVisionCone
               ? {
@@ -896,9 +960,10 @@ function updateFollowedTeam(possessionTeam, dt) {
         // passing sequence (the network hides immediately while the old team
         // is out of possession, and the streak resets on this switch).
         passingNet.breakRetention();
-        // A new team owns a new set of unit webs: drop the fade state so the
-        // old team's wires never linger under the new team's colours.
+        // A new team owns a new spine: drop the fade state so the old team's
+        // links never linger under the new team's colours.
         networkFade.reset();
+        networkPhase.reset();
         // Transient overlays belong to the old team; never show them under
         // the new team's colours during the crossfade. Pass lanes are retained
         // as fading ghosts so a turnover reads as a handover, not a vanish.
@@ -958,8 +1023,26 @@ function updateAnalysisReadout(hasCarrier, setPieceActive, possessionTeam) {
   els.analysisReadout.innerHTML = text;
 }
 
+/**
+ * Player marker path. Outfielders stay circles; keepers are upward triangles
+ * with the same visual mass, readable at every zoom and unmistakable in a
+ * crowd. `radius` is the circle radius the emphasis system produced.
+ */
+function traceBodyMarker(ctx, sx, sy, radius, isGk) {
+  ctx.beginPath();
+  if (!isGk) {
+    ctx.arc(sx, sy, radius, 0, Math.PI * 2);
+    return;
+  }
+  const h = radius * 1.2;
+  ctx.moveTo(sx, sy - h);
+  ctx.lineTo(sx + h * 0.94, sy + h * 0.62);
+  ctx.lineTo(sx - h * 0.94, sy + h * 0.62);
+  ctx.closePath();
+}
+
 /** Draw the overlay layer for the followed team (both sides while fading). */
-function drawOverlays(players, possessionTeam, setPieceActive, dt, ball) {
+function drawOverlays(players, possessionTeam, setPieceActive, dt, ball, animDt = dt, shapeState = []) {
   const teams = [];
   if (teamBlend < 1 && overlayTeamPrev !== displayTeam) {
     teams.push({ team: overlayTeamPrev, alpha: 1 - teamBlend });
@@ -968,8 +1051,14 @@ function drawOverlays(players, possessionTeam, setPieceActive, dt, ball) {
 
   const rect = { x: OFFSET_X, y: OFFSET_Y, w: PITCH_PX_W, h: PITCH_PX_H };
   if (effects.isVisible('heatmap')) {
-    for (const { team, alpha } of teams) {
-      drawHeatmap(ctx, rect, heat[team], team, alpha, getVariant('heatmap'));
+    const focus = playerHeatFocus ? playerHeats.get(playerHeatFocus.team, playerHeatFocus.shirt) : null;
+    if (playerHeatFocus) {
+      // Focused mode replaces the team wash; an empty grid draws nothing.
+      if (focus) drawHeatmap(ctx, rect, focus, playerHeatFocus.team, 1, getVariant('heatmap'));
+    } else {
+      for (const { team, alpha } of teams) {
+        drawHeatmap(ctx, rect, heat[team], team, alpha, getVariant('heatmap'));
+      }
     }
   }
 
@@ -977,10 +1066,6 @@ function drawOverlays(players, possessionTeam, setPieceActive, dt, ball) {
   // spaces never fight the pass network or the bodies. Blue and pink shares
   // are already blended per cell by the control model.
   if (effects.isVisible('intercept') && interceptField && interceptAlpha > 0.01) {
-    if (!interceptGLTried) {
-      interceptGLTried = true;
-      interceptGL = createInterceptGL();
-    }
     drawInterceptField(ctx, rect, interceptField, interceptAlpha, {
       toScreen,
       players,
@@ -996,34 +1081,32 @@ function drawOverlays(players, possessionTeam, setPieceActive, dt, ball) {
     drawTeamShapes(ctx, toScreen, shapeState, 1);
   }
 
-  // Dribble zones: drawn for the panel's current scope — the followed team
-  // by default, one player once a player is selected — and time-aware, so
-  // zones and markers fill in as the match plays.
-  if (effects.isVisible('dribbles')) {
-    const stats = dribblePanel?.layerStats();
-    if (stats) {
-      drawDribbleLayer(ctx, toScreen, stats, dribblePanel.layerTeam(), {
-        alpha: zoneAlpha,
-        hoverZone,
-        selectedZone: dribblePanel.selectedZone ?? null,
-      });
-    }
+  // Passing network: the team in possession, immediately — the phase loop
+  // starts on the turnover, not on the follow-team crossfade. The sequencer
+  // spotlights one spine segment at a time — DEF, MID, FWD, then the whole
+  // team — looping until the team loses the ball.
+  const possTeam = possessionTeam === 0 || possessionTeam === 1 ? possessionTeam : -1;
+  if (possTeam !== lastNetPossession) {
+    // New team owns a new spine: drop the fade state and the pass bead so the
+    // old team's links never linger under the new team's colours.
+    networkFade.reset();
+    networkPulse = null;
+    lastNetPossession = possTeam;
   }
-
-  // Passing network: followed team, visible through the crossfade, and shown
-  // until possession is lost (the streak is broken on the team switch).
-  const netAlpha = Math.max(0, teamBlend);
-  const stillInPossession = possessionTeam === displayTeam;
-  if (effects.isVisible('network') && netAlpha > 0.01 && stillInPossession) {
-    // The live squad seeds the node set: every shirt is a node, even before
-    // its first touch. Roles split the web into DEF / MID / FWD unit webs;
-    // outlet mode keeps one same-unit wire per player in this possession.
+  lastNetPhase = networkPhase.update(animDt, possTeam, possTeam);
+  const netPhase = lastNetPhase;
+  const netAlpha = netPhase.alpha;
+  if (effects.isVisible('network') && netAlpha > 0.01 && netPhase.active) {
+    // The live squad seeds the node set: every outfield shirt is a node, even
+    // before its first touch. Roles group the nodes into DEF / MID / FWD, and
+    // the spine over all of them is already connected on this first possession
+    // frame.
     const roster = players
-      .filter((p) => p.team === displayTeam)
+      .filter((p) => p.team === possTeam)
       .map((p) => ({ team: p.team, shirt: p.shirt, x: p.x, y: p.y, role: p.role }));
     const networkMode = getVariant('network') === 'mesh' ? 'mesh' : 'outlet';
     const simNow = typeof engine?.get_sim_time === 'function' ? engine.get_sim_time() : 0;
-    const snap = passingNet.snapshot(8, displayTeam, roster, networkMode, simNow);
+    const snap = passingNet.snapshot(8, possTeam, roster, networkMode, simNow);
     // Resolve nodes on the live bodies so links move with the players.
     const livePositions = new Map();
     for (const p of players) livePositions.set(`${p.team}:${p.shirt}`, { x: p.x, y: p.y });
@@ -1034,8 +1117,8 @@ function drawOverlays(players, possessionTeam, setPieceActive, dt, ball) {
       else networkPulse = null;
     }
     drawPassingNetwork(
-      ctx, toScreen, snap, netAlpha, displayTeam, livePositions, netPulse,
-      { fade: networkFade, dt },
+      ctx, toScreen, snap, netAlpha, possTeam, livePositions, netPulse,
+      { fade: networkFade, dt, phase: netPhase.weights },
     );
   }
 
@@ -1068,8 +1151,18 @@ function drawOverlays(players, possessionTeam, setPieceActive, dt, ball) {
   }
   const showOffside = offsideEligible && offsideVisible;
   if (showOffside) {
-    if (!Number.isFinite(offsideX)) offsideX = rawOffside;
-    else offsideX += (rawOffside - offsideX) * (1 - Math.exp(-dt / OFFSIDE_SMOOTH_TAU));
+    offsideAnimT += animDt;
+    offsideExitT = 0;
+    // Entrance: the line starts at the centre line and races the back line —
+    // fast tracking until it arrives, then the calm live smoothing.
+    if (!Number.isFinite(offsideX)) offsideX = 0;
+    else {
+      const tau = offsideAnimT < OFFSIDE_TRAVEL ? OFFSIDE_FAST_TAU : OFFSIDE_SMOOTH_TAU;
+      offsideX += (rawOffside - offsideX) * (1 - Math.exp(-dt / tau));
+    }
+  } else {
+    offsideAnimT = 0;
+    offsideExitT += animDt;
   }
   offsideAlpha += ((showOffside ? 1 : 0) - offsideAlpha) *
     (1 - Math.exp(-dt / OFFSIDE_FADE_TAU));
@@ -1078,7 +1171,13 @@ function drawOverlays(players, possessionTeam, setPieceActive, dt, ball) {
     offsideX = NaN;
   }
   if (effects.isVisible('offside') && offsideAlpha > 0.01) {
-    drawOffsideLine(ctx, toScreen, offsideX, offsideAlpha, OFFSET_Y, OFFSET_Y + PITCH_PX_H);
+    // Height unfolds from the centre spot while the line travels in, and folds
+    // back to a point wherever it stands while it leaves.
+    const growth = showOffside
+      ? Math.min(1, offsideAnimT / OFFSIDE_GROW)
+      : Math.max(0, 1 - offsideExitT / OFFSIDE_SHRINK);
+    drawOffsideLine(ctx, toScreen, offsideX, offsideAlpha, OFFSET_Y, OFFSET_Y + PITCH_PX_H,
+      { growth });
   }
 
   if (effects.isVisible('analysis')) {
@@ -1182,13 +1281,11 @@ function startEngine(xml) {
   momentum.reset();
   passingNet.reset();
   networkFade.reset();
+  networkPhase.reset();
+  dribbleZoneFx.reset();
+  lastNetPossession = -1;
   attackLanesFx.reset();
   attackChannelsFx.reset();
-  playerHeat.reset();
-  chosenPlayerShirt = null;
-  playerHeatTimer = 0;
-  lastPlayerHeatTeam = -1;
-  lastPlayerHeatSample = -Infinity;
   lastLaneCompute = -Infinity;
   lastAttackLanes = { active: false, lanes: [], bestPass: null };
   lastChannelCompute = -Infinity;
@@ -1225,11 +1322,9 @@ function startEngine(xml) {
   const meta = [engine.get_competition_id(), engine.get_season(), engine.get_game_date()]
     .filter(Boolean);
   els.matchInfo.textContent = meta.length ? meta.join(' · ') : '';
-  // Fresh match → fresh whole-match dribble index; the panel resets with it.
-  hidePlayerMenu();
+  // Fresh match → fresh whole-match index.
   hoveredPlayer = null;
-  hoverZone = null;
-  buildDribbleIndex();
+  buildMatchIndex();
   updateClockLabel();
   updateStats();
   setStatus(`${engine.get_duration_secs().toFixed(0)} s of match loaded`, 'success');
@@ -1315,7 +1410,7 @@ function updateEvents() {
             home: { cols: heat[0].cols, rows: heat[0].rows, max: heat[0].max, grid: heat[0].grid.slice() },
             away: { cols: heat[1].cols, rows: heat[1].rows, max: heat[1].max, grid: heat[1].grid.slice() },
           },
-          index: dribbleIndex,
+          index: matchIndex,
         },
       });
     }
@@ -1510,9 +1605,6 @@ function render(dt = 0) {
   // only, but the pass fan, corridor interception and run channels all need
   // real vx/vy to predict where bodies will be.
   const simNow = typeof engine.get_sim_time === 'function' ? engine.get_sim_time() : 0;
-  // The analysis panel shows "so far" stats by default: hand it the clock
-  // every frame. It re-renders only when a dribble boundary is crossed.
-  dribblePanel?.setNow(simNow);
   for (const p of players) {
     const key = `${p.team}:${p.shirt}`;
     const prev = playerVelocity.get(key);
@@ -1637,16 +1729,56 @@ function render(dt = 0) {
   try {
   updateFollowedTeam(possessionTeam, dt);
   updateTeamChip();
-  // The zone layer and the team lens follow possession unless the analyst
-  // has pinned a player (that selection owns both the panel and the layer).
-  if (dribblePanel && dribblePanel.view !== 'player') {
-    dribblePanel.setTeam(displayTeam);
-  }
   if (typeof engine.get_sim_time === 'function') {
     sampleHeat(overlayPlayers, engine.get_sim_time());
-    samplePlayerHeat(overlayPlayers, engine.get_sim_time());
+    updateMinimapPlayer(overlayPlayers, engine.get_sim_time());
   }
-  drawOverlays(overlayPlayers, possessionTeam, setPieceActive, dt, ball);
+  // Pausing freezes the transient overlay clocks (lanes, channels, network
+  // phases, offside entrance) so the analyst reads a still frame.
+  const overlayDt = playing ? dt : 0;
+
+  // Intercept control field: re-score at 10 Hz, then ease the layer's own
+  // strength every frame. Loose-ball and high-press frames ramp to full; the
+  // rest of the time the layer stays a quiet manual wash. When the WebGL
+  // surface is active it evaluates the model per pixel itself, so the CPU
+  // scores only the trigger, team times and tags — the raster is skipped.
+  if (interceptGL?.isLost()) {
+    // A dead context falls back to the CPU raster, and a fresh one is tried
+    // on the next frame — the layer never vanishes, it just gets cheaper.
+    interceptGL = null;
+    interceptGLTried = false;
+  }
+  if (!interceptGLTried) {
+    interceptGLTried = true;
+    interceptGL = createInterceptGL();
+  }
+  if (simNow - lastInterceptCompute >= 0.1) {
+    lastInterceptCompute = simNow;
+    interceptField = computeInterceptField(overlayPlayers, ball, ball, {
+      possessionTeam,
+      setPiece: setPieceActive,
+      grid: interceptGL === null,
+    });
+  }
+  const interceptTarget = interceptField
+    ? interceptHold
+      ? 1
+      : Math.max(INTERCEPT.ambient, interceptField.trigger)
+    : 0;
+  const interceptTau = interceptTarget > interceptAlpha ? INTERCEPT.fadeTau : INTERCEPT.fadeOutTau;
+  const teamShapeGeometries = [
+    teamShapeGeometry(overlayPlayers, 0),
+    teamShapeGeometry(overlayPlayers, 1),
+  ];
+  const teamShapeRender = teamShapesFx.update(overlayDt, teamShapeGeometries, {
+    possessionTeam,
+  });
+  if (overlayDt > 0) {
+    interceptAlpha += (interceptTarget - interceptAlpha) *
+      (1 - Math.exp(-overlayDt / interceptTau));
+  }
+  drawOverlays(overlayPlayers, possessionTeam, setPieceActive, dt, ball, overlayDt,
+    teamShapeRender);
 
   // Live positions for overlays that must stay attached to the players.
   const liveByKey = new Map();
@@ -1664,7 +1796,6 @@ function render(dt = 0) {
   // A dribbler can push the ball a few metres ahead of his boots; 3.5 m still
   // identifies the man on the ball without latching onto a receiver mid-pass.
   const hasCarrier = carrier && bestD <= 3.5 && !setPieceActive;
-  const overlayDt = playing ? dt : 0;
 
   // Vision cone: smooth fade in/out. The alpha is deliberately continuous
   // across a carrier change — resetting it on every pass blanked the field
@@ -1728,28 +1859,6 @@ function render(dt = 0) {
     drawVisionCone(ctx, toScreen, lastVisionCone, visionFade, visionVariant);
   }
 
-  // Live vision for the player panel: only the man currently on the ball has
-  // a meaningful sight picture, so everyone else gets a clear "not on ball".
-  if (dribblePanel && typeof dribblePanel.setLiveVision === 'function') {
-    const entry = hasCarrier && carrier && dribbleIndex
-      ? dribbleIndex.playerByKey(carrier.team, carrier.shirt)
-      : null;
-    if (entry?.pid && lastVisionCone) {
-      const best = lastAttackLanes.bestPass;
-      dribblePanel.setLiveVision({
-        pid: entry.pid,
-        coverage: lastVisionCone.coverage,
-        visible: lastVisionCone.visible?.length ?? 0,
-        blind: lastVisionCone.blind?.length ?? 0,
-        best: best && best.player
-          ? { shirt: best.player.shirt, p: best.p }
-          : null,
-      });
-    } else {
-      dribblePanel.setLiveVision(null);
-    }
-  }
-
   // Run channels are re-scored at 10 Hz and anchored to live runners.
   const ballProgress = ball.x * attackDir;
   if (!setPieceActive && ballProgress > 15 && possessionTeam === displayTeam) {
@@ -1782,7 +1891,24 @@ function render(dt = 0) {
     return (key && liveByKey.get(key)) || ch.from;
   });
   if (effects.isVisible('attackChannels')) {
-    drawAttackChannels(ctx, toScreen, channelSet, teamBlend, getVariant('runChannels'));
+    const runVariant = getVariant('runChannels');
+    drawAttackChannels(ctx, toScreen, channelSet, teamBlend, runVariant, displayTeam);
+    // The arrows default also highlights the lane with the most probable gaps
+    // and run spaces; the lab alternates stay pure.
+    if (runVariant === 'arrows') drawRunSpaceLane(ctx, toScreen, channelSet, teamBlend, displayTeam);
+  }
+
+  // Dribble-gap triangle: live attack-half tracking of the possession
+  // carrier plus the widest defender pair ahead of him, with a slow fade-out
+  // that follows the held three players once the zone stops qualifying.
+  let zoneTarget = null;
+  if (!setPieceActive && (possessionTeam === 0 || possessionTeam === 1)) {
+    zoneTarget = dribbleZoneGeometry(
+      overlayPlayers, ball, possessionTeam, possessionTeam === 0 ? 1 : -1);
+  }
+  lastDribbleZone = dribbleZoneFx.update(overlayDt, zoneTarget, overlayPlayers);
+  if (effects.isVisible('dribbles') && lastDribbleZone) {
+    drawDribbleZone(ctx, toScreen, lastDribbleZone);
   }
 
   updateAnalysisReadout(hasCarrier, setPieceActive, possessionTeam);
@@ -1857,10 +1983,27 @@ function render(dt = 0) {
   const ringVariant = getVariant('carrierRing');
   const ringSpan = carrierEmphasis.emphasis - carrierEmphasis.base;
 
+  // Dribble-zone cast: the carrier and the two defenders in the open gap are
+  // highlighted in their own primary colours while the zone is on screen, so
+  // the triangle reads as an attacker against a defence rather than three
+  // anonymous grey dots. Alpha follows the zone fade.
+  const dribbleActive = effects.isVisible('dribbles')
+    && lastDribbleZone
+    && (lastDribbleZone.alpha ?? 0) > 0.01;
+  const dribbleKeys = new Map();
+  if (dribbleActive) {
+    for (const v of [lastDribbleZone.a, lastDribbleZone.d1, lastDribbleZone.d2]) {
+      if (v && Number.isFinite(v.team) && Number.isFinite(v.shirt)) {
+        dribbleKeys.set(`${v.team}:${v.shirt}`, lastDribbleZone.alpha ?? 1);
+      }
+    }
+  }
+
   for (let i = 0; i < players.length; i++) {
     if (hiddenSlots.has(i)) continue;
     const p = players[i];
     const markerRadius = carrierEmphasis.get(`${p.team}:${p.shirt}`);
+    const zoneGlow = dribbleKeys.get(`${p.team}:${p.shirt}`) ?? 0;
     // Ownership alpha for the possession ring: 0 at the base radius, 1 at full
     // carrier size, smooth-stepped so the old ring fades as the new one grows.
     // Not gated on the toggle, so switching Carrier grow off fades the ring out
@@ -1887,9 +2030,10 @@ function render(dt = 0) {
     const [sx, sy] = toScreen(px, py);
 
     // Football GEV Figma nodes: 10px dots, no numbers, no shadows.
-    // - Default outfield: grey #4F547D (home hollow, away solid).
-    // - GK on both ends: always team colour (blue home / pink away).
-    // - Ball carrier: always team colour + outer ring in the same colour.
+    // - Default outfield: grey #4F547D circles (home hollow, away solid).
+    // - GK on both ends: team-coloured upward triangles (blue home / pink
+    //   away), so the keeper is distinguishable from the outfield circles.
+    // - Ball carrier: always team colour + outer ring in the same colour;
     const isGk = p.role === ROLE.GK || p.shirt === 1;
     const isCarrier = ballCarrier && p.team === ballCarrier.team && p.shirt === ballCarrier.shirt;
     const homeCol = '#52B4F5';
@@ -1901,35 +2045,56 @@ function render(dt = 0) {
 
     if (!special && p.team === 0) {
       // Home outfield: hollow grey outline (Figma Ellipse 24/25/27/28/29/30/26).
-      ctx.beginPath();
-      ctx.arc(sx, sy, markerRadius, 0, Math.PI * 2);
+      traceBodyMarker(ctx, sx, sy, markerRadius, false);
       ctx.strokeStyle = greyCol;
       ctx.lineWidth = 3;
       ctx.stroke();
     } else if (!special) {
       // Away outfield: solid grey dot (Figma Ellipse 31/32/39/35/36/37/38/33/34).
-      ctx.beginPath();
-      ctx.arc(sx, sy, markerRadius, 0, Math.PI * 2);
+      traceBodyMarker(ctx, sx, sy, markerRadius, false);
       ctx.fillStyle = greyCol;
       ctx.fill();
     } else if (isCarrier) {
       // Carrier: solid team colour + Figma halo + outer circular border.
       // Halo: 16px circle, 2px border at 10% team colour (Ellipse 29).
+      // A keeper who carries the ball keeps the triangle body inside the halo.
       ctx.beginPath();
       ctx.arc(sx, sy, markerRadius + CARRIER_RING_GAP, 0, Math.PI * 2);
       ctx.strokeStyle = p.team === 0 ? 'rgba(82,180,245,0.1)' : 'rgba(200,97,209,0.4)';
       ctx.lineWidth = 2;
       ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(sx, sy, markerRadius, 0, Math.PI * 2);
+      traceBodyMarker(ctx, sx, sy, markerRadius, isGk);
       ctx.fillStyle = teamCol;
       ctx.fill();
     } else {
-      // GK without the ball: solid team colour only, no halo, no ring.
-      ctx.beginPath();
-      ctx.arc(sx, sy, markerRadius, 0, Math.PI * 2);
+      // GK without the ball: solid team-colour triangle, no halo, no ring.
+      traceBodyMarker(ctx, sx, sy, markerRadius, true);
       ctx.fillStyle = teamCol;
       ctx.fill();
+    }
+
+    // Dribble-zone cast: the three involved players wear their own primary
+    // colour instead of grey while the triangle is on screen. The carrier is
+    // already team-coloured; this brings the two defenders (and the carrier
+    // when Carrier grow is off) into the same read, with a soft outer ring.
+    if (!special && zoneGlow > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, zoneGlow);
+      traceBodyMarker(ctx, sx, sy, markerRadius, false);
+      ctx.fillStyle = teamCol;
+      ctx.fill();
+      // Cover the hollow home outline as well as the solid away dot.
+      ctx.strokeStyle = teamCol;
+      ctx.lineWidth = p.team === 0 ? 3 : 1.2;
+      ctx.stroke();
+      ctx.globalAlpha = Math.min(1, 0.56 * zoneGlow);
+      ctx.beginPath();
+      ctx.arc(sx, sy, markerRadius + 4, 0, Math.PI * 2);
+      ctx.strokeStyle = teamCol;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.restore();
+      ctx.globalAlpha = 1;
     }
 
     // Possession ring: team-colour outer circular border for the carrier only.
@@ -1957,12 +2122,18 @@ function render(dt = 0) {
     }
   }
 
-  // Ball trail: a long soft-white streak under the ball, drawn from the real
+  // Ball trail: a long soft streak under the ball, drawn from the real
   // trajectory so passes that bend in the air bend the line with them. The
   // history is long, so the streak stretches with speed, and the eased fade
-  // shrinks it smoothly back to the ball as play checks.
+  // shrinks it smoothly back to the ball as play checks. White by default;
+  // the lab can tint it in the carrier's team colour.
   if (trailOn && trailShown > 0.02) {
-    drawBallTrail(ctx, toScreen, ballTrail.points, { fade: trailShown });
+    const trailTeam = ballCarrier ? ballCarrier.team
+      : possessionTeam === 0 || possessionTeam === 1 ? possessionTeam : displayTeam;
+    const trailColor = getVariant('ballTrail') === 'team'
+      ? (trailTeam === 1 ? '#C861D1' : '#52B4F5')
+      : '#ffffff';
+    drawBallTrail(ctx, toScreen, ballTrail.points, { fade: trailShown, color: trailColor });
   }
 
   // Ball (pinned to the final slot by the buffer layout).
@@ -2000,7 +2171,7 @@ function render(dt = 0) {
 
 /**
  * Ring + name over the body under the cursor: the pitch's affordance for
- * "click me for this player's analysis". Drawn last so it sits on top.
+ * "click me to isolate this player's heatmap". Drawn last so it sits on top.
  */
 function drawHoveredPlayer() {
   if (!hoveredPlayer) return;
@@ -2012,7 +2183,7 @@ function drawHoveredPlayer() {
     return;
   }
   const [hx, hy] = toScreen(hp.x, hp.y);
-  const entry = dribbleIndex?.playerByKey(hp.team, hp.shirt);
+  const entry = matchIndex?.playerByKey(hp.team, hp.shirt);
   const label = entry?.name ? `${entry.name} · #${hp.shirt}` : `#${hp.shirt}`;
   // Keep the hover affordance outside the possession ring when the cursor is
   // on the carrier, and only slightly larger than the body otherwise.
@@ -2219,10 +2390,6 @@ for (const button of effectButtons) {
     effects.toggleEnabled(key);
     syncEffectButtons();
     clearPresetState();
-    // Turning on a layer that has nothing to draw deserves an explanation.
-    if (key === 'dribbles' && effects.isEnabled('dribbles') && dribbleIndex && !dribbleIndex.hasDribbleData) {
-      setStatus('This feed records no take-on or carry events — dribble zones and stats stay empty.', 'warning');
-    }
   });
 }
 if (els.shuffle) {
@@ -2273,13 +2440,6 @@ function hitTestLaneTarget(canvasX, canvasY) {
   return best;
 }
 
-function hitTestZone(canvasX, canvasY) {
-  if (!dribblePanel || !effects.isVisible('dribbles')) return null;
-  const [wx, wy] = fromScreen(canvasX, canvasY);
-  if (Math.abs(wx) > PITCH_W_M / 2 || Math.abs(wy) > PITCH_H_M / 2) return null;
-  return zoneOf(wx, wy, dribblePanel.layerTeam());
-}
-
 function hideLaneTooltip() {
   if (els.laneTooltip) {
     els.laneTooltip.hidden = true;
@@ -2294,9 +2454,9 @@ function showLaneTooltip(target, ev) {
   const key = `${target.team}:${target.shirt}`;
   if (key !== hoveredLaneTargetKey) {
     hoveredLaneTargetKey = key;
-    const entry = dribbleIndex ? dribbleIndex.playerByKey(target.team, target.shirt) : null;
     const strong = document.createElement('strong');
-    strong.textContent = entry ? entry.label : `#${target.shirt}`;
+    const tipEntry = matchIndex ? matchIndex.playerByKey(target.team, target.shirt) : null;
+    strong.textContent = tipEntry ? tipEntry.label : `#${target.shirt}`;
     const meta = document.createElement('span');
     meta.className = 'lt-meta';
     const teamName = target.team === 0 ? 'Home' : 'Away';
@@ -2311,73 +2471,6 @@ function showLaneTooltip(target, ev) {
   tip.style.left = `${left}px`;
   tip.style.top = `${top}px`;
   tip.hidden = false;
-}
-
-function hidePlayerMenu() {
-  const menu = els.playerContext;
-  if (!menu || menu.hidden) return;
-  menu.hidden = true;
-  menu.innerHTML = '';
-}
-
-/** Open the click menu for a pitch body, kept inside the stage. */
-function showPlayerMenu(player, ev) {
-  const menu = els.playerContext;
-  if (!menu || !dribbleIndex) return;
-  const entry = dribbleIndex.playerByKey(player.team, player.shirt);
-  const pid = entry ? entry.pid : null;
-  const dribbles = pid ? dribbleIndex.dribblesOf(pid) : [];
-
-  menu.innerHTML = '';
-  const title = document.createElement('div');
-  title.className = 'ctx-title';
-  const strong = document.createElement('strong');
-  strong.textContent = entry ? entry.label : `#${player.shirt}`;
-  title.appendChild(strong);
-  title.appendChild(document.createTextNode(
-    `${player.team === 0 ? 'Home' : 'Away'} · #${player.shirt}`,
-  ));
-  menu.appendChild(title);
-
-  const addItem = (label, fn) => {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.setAttribute('role', 'menuitem');
-    button.textContent = label;
-    button.addEventListener('click', () => { hidePlayerMenu(); fn(); });
-    menu.appendChild(button);
-  };
-
-  addItem('Open player analysis', () => {
-    if (pid) dribblePanel.open('player', { team: player.team, player: pid });
-    else setStatus('That player is not in the match roster.', 'warning');
-  });
-  addItem('Show team dribble zones', () => {
-    effects.setEnabled('dribbles', true);
-    syncEffectButtons();
-    clearPresetState();
-    dribblePanel.open('team', { team: player.team });
-  });
-  if (dribbles.length) {
-    const first = dribbles[0];
-    addItem(`Jump to first dribble · ${formatClock(first.t)}`, () => {
-      seekTo(first.mt, `Jumped to ${formatClock(first.t)} — paused to inspect.`);
-      playing = false;
-      els.playpause.textContent = '▶ Play';
-    });
-  }
-
-  menu.hidden = false;
-  const stageRect = els.stage.getBoundingClientRect();
-  const mw = menu.offsetWidth || 214;
-  const mh = menu.offsetHeight || 140;
-  let x = ev.clientX - stageRect.left;
-  let y = ev.clientY - stageRect.top + 10;
-  if (x + mw > stageRect.width) x = Math.max(4, x - mw - 14);
-  if (y + mh > stageRect.height) y = Math.max(4, stageRect.height - mh - 6);
-  menu.style.left = `${x}px`;
-  menu.style.top = `${y}px`;
-  menu.querySelector('button')?.focus();
 }
 
 els.canvas.addEventListener('pointerdown', (ev) => {
@@ -2413,7 +2506,6 @@ els.canvas.addEventListener('pointermove', (ev) => {
   const prevKey = hoveredPlayer ? `${hoveredPlayer.team}:${hoveredPlayer.shirt}` : '';
   if (key !== prevKey) hoveredPlayer = player;
   els.canvas.style.cursor = (target || player) ? 'pointer' : 'default';
-  hoverZone = (target || player) ? null : hitTestZone(cx, cy);
 });
 
 els.canvas.addEventListener('pointerleave', hideLaneTooltip);
@@ -2427,27 +2519,20 @@ els.canvas.addEventListener('pointerup', (ev) => {
   const [cx, cy] = pointerToCanvas(ev);
   const target = hitTestLaneTarget(cx, cy);
   if (target) {
-    const entry = dribbleIndex ? dribbleIndex.playerByKey(target.team, target.shirt) : null;
-    const label = entry ? entry.label : `#${target.shirt}`;
-    if (entry && dribblePanel) {
-      dribblePanel.open('player', { team: target.team, player: entry.pid });
-      setStatus(`Pass target: ${label} · ${Math.round((target.p ?? 0) * 100)}% completion.`);
-    } else {
-      setStatus(`Pass target: ${label} · ${Math.round((target.p ?? 0) * 100)}% completion.`);
-    }
+    const chipEntry = matchIndex ? matchIndex.playerByKey(target.team, target.shirt) : null;
+    const label = chipEntry ? chipEntry.label : `#${target.shirt}`;
+    setStatus(`Pass target: ${label} · ${Math.round((target.p ?? 0) * 100)}% completion.`);
     return;
   }
+  // Click a body to isolate his heatmap; click him again to return to the
+  // team wash. Lane chips keep priority (handled above).
   const player = hitTestPlayer(cx, cy);
   if (player) {
-    showPlayerMenu(player, ev);
-    return;
-  }
-  hidePlayerMenu();
-  const zone = hitTestZone(cx, cy);
-  if (zone != null && dribblePanel) {
-    // Clicking a zone selects it: open the team lens if the panel is shut.
-    if (!dribblePanel.isOpen()) dribblePanel.open('team', { team: dribblePanel.layerTeam() });
-    dribblePanel.setZone(dribblePanel.selectedZone === zone ? null : zone);
+    if (playerHeatFocus && playerHeatFocus.team === player.team && playerHeatFocus.shirt === player.shirt) {
+      setPlayerHeatFocus(null, null);
+    } else {
+      setPlayerHeatFocus(player.team, player.shirt);
+    }
   }
 });
 
@@ -2455,7 +2540,6 @@ els.canvas.addEventListener('pointercancel', () => { panning = null; });
 els.canvas.addEventListener('pointerleave', () => {
   if (panning) return;
   hoveredPlayer = null;
-  hoverZone = null;
   els.canvas.style.cursor = 'default';
 });
 
@@ -2499,12 +2583,6 @@ if (els.resetView) {
     setStatus('View reset.');
   });
 }
-if (els.zoneAlpha) {
-  els.zoneAlpha.addEventListener('input', () => {
-    zoneAlpha = Math.min(1, Math.max(0.15, parseFloat(els.zoneAlpha.value) || 0.55));
-    if (els.zoneAlphaVal) els.zoneAlphaVal.textContent = `${Math.round(zoneAlpha * 100)}%`;
-  });
-}
 if (els.laneHold) {
   const syncLaneHold = () => {
     const value = Math.min(6, Math.max(0.5, parseFloat(els.laneHold.value) || 2.4));
@@ -2534,17 +2612,6 @@ if (els.networkDecay) {
 }
 syncZoomControl();
 
-// Click-away and Escape dismiss the context menu (the panel hides itself
-// through its own keydown handler when focus is inside it).
-document.addEventListener('pointerdown', (ev) => {
-  const menu = els.playerContext;
-  if (!menu || menu.hidden) return;
-  if (menu.contains(ev.target) || ev.target === els.canvas) return;
-  hidePlayerMenu();
-});
-document.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape') hidePlayerMenu();
-});
 els.playpause.addEventListener('click', () => {
   playing = !playing;
   els.playpause.textContent = playing ? '⏸ Pause' : '▶ Play';
@@ -2582,7 +2649,7 @@ if (els.freezeFrame) {
     frozenFrame = {
       time: at,
       ball: lastBall ? { x: lastBall.x, y: lastBall.y } : null,
-      players: lastPlayers.map((p) => ({ x: p.x, y: p.y, team: p.team, shirt: p.shirt })),
+      players: lastPlayers.map((p) => ({ x: p.x, y: p.y, team: p.team, shirt: p.shirt, role: p.role })),
       previous: possessionHistory[possessionHistory.length - 1 - freezeHistoryIndex] ?? null,
       lanes: effects.isVisible('passingLanes') ? lastRenderedLanes.map((lane) => ({ ...lane })) : [],
       vision: effects.isVisible('visionCone') && lastVisionCone
@@ -2712,13 +2779,11 @@ function seekTo(target, message) {
   momentum.reset();
   passingNet.reset();
   networkFade.reset();
+  networkPhase.reset();
+  dribbleZoneFx.reset();
+  lastNetPossession = -1;
   attackLanesFx.reset();
   attackChannelsFx.reset();
-  playerHeat.reset();
-  chosenPlayerShirt = null;
-  playerHeatTimer = 0;
-  lastPlayerHeatTeam = -1;
-  lastPlayerHeatSample = -Infinity;
   lastLaneCompute = -Infinity;
   lastAttackLanes = { active: false, lanes: [], bestPass: null };
   lastChannelCompute = -Infinity;
@@ -2907,8 +2972,8 @@ window.__gev = {
   get engine() { return engine; },
   get players() { return lastPlayers; },
   get ball() { return lastBall; },
-  get panel() { return dribblePanel; },
-  get index() { return dribbleIndex; },
+  get index() { return matchIndex; },
+  get dribbleZone() { return lastDribbleZone; },
   get view() { return view; },
   get networkMode() { return getVariant('network') === 'mesh' ? 'mesh' : 'outlet'; },
   get network() { return passingNet; },
@@ -2925,6 +2990,7 @@ window.__gev = {
   get replayRecorder() { return replayRecorder; },
   get replay3d() { return replay3d; },
   get displayTeam() { return displayTeam; },
+  get netPhase() { return lastNetPhase; },
   get teamBlend() { return teamBlend; },
   toScreen,
   seekTo,

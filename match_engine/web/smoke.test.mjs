@@ -27,16 +27,18 @@ test('analysis presets and the lane-memory control are present', () => {
   assert.match(html, /id="lane-hold"/);
 });
 
-test('the effects bar, the panel shell and the view controls are all present', () => {
+test('the effects bar and the view controls are all present', () => {
   const buttons = [...html.matchAll(/data-effect="([\w-]+)"/g)].map((m) => m[1]);
   assert.deepEqual([...buttons].sort(), EFFECTS.map((e) => e.key).sort());
-  for (const id of ['player-panel', 'player-context', 'stage', 'zoom', 'zoomval',
-    'reset-view', 'zone-alpha', 'zone-alphaval', 'gev-canvas']) {
+  for (const id of ['stage', 'zoom', 'zoomval', 'reset-view', 'gev-canvas']) {
     assert.ok(html.includes(`id="${id}"`), `index.html lacks #${id}`);
   }
-  assert.match(html, /role="tablist"/, 'panel tabs exist in the markup');
-  const horizons = [...html.matchAll(/data-horizon="([\w-]+)"/g)].map((m) => m[1]).sort();
-  assert.deepEqual(horizons, ['sofar', 'whole'], 'the stats-window toggle exists under the pitch');
+  // The analysis panel, context menu, zone opacity and stats window went
+  // away with the old dribble zone.
+  for (const id of ['player-panel', 'player-context', 'zone-alpha', 'zone-alphaval']) {
+    assert.ok(!html.includes(`id="${id}"`), `index.html still has #${id}`);
+  }
+  assert.ok(!html.includes('data-horizon='), 'no stats-window toggle under the pitch');
   assert.match(html, /app\.js\?v=\d+/, 'the module is cache-busted');
 });
 

@@ -10,7 +10,7 @@ import { createPlayerPool } from './players.js';
 import { createDirector } from './director.js';
 import { createAtmosphere } from './atmosphere.js';
 import { createAnalysis3D } from './analysis3d.js';
-import { formatClock } from '../dribbles.js';
+import { formatClock } from '../matchIndex.js';
 import { EffectComposer } from '../vendor/three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from '../vendor/three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from '../vendor/three/addons/postprocessing/ShaderPass.js';

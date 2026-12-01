@@ -7,6 +7,7 @@ export const ATTACK_LANE = {
   hold: 2.4,
   maxBlur: 3.0,
   pulseDuration: 0.62,
+  bestTau: 0.35,
 };
 
 /**
@@ -17,6 +18,26 @@ export const ATTACK_LANE = {
  * the halfway line and blur-fade when the carrier leaves the attacking half.
  * A completed pass can add a pulse that travels down the destination lane.
  */
+/**
+ * Best-conversion lane: the highest eased score wins. Scores already fuse the
+ * imminent situation — carrier momentum plus the best passFan completion into
+ * the band (defender corridor clearance, receiver control, xT gain, pressure)
+ * — so the max is the lane with the best chance of turning into something.
+ * Stale ghosts from the previous possession never win while the current
+ * team's lanes are tracked. Ties keep the first lane: stable, no strobing.
+ */
+export function selectBestLane(lanes, activeTeam = null) {
+  const pool = (lanes ?? []).filter((lane) => lane && (lane.alpha ?? 1) > 0.01);
+  if (pool.length === 0) return null;
+  const mine = Number.isFinite(activeTeam) ? pool.filter((lane) => lane.team === activeTeam) : pool;
+  const list = mine.length > 0 ? mine : pool;
+  let best = null;
+  for (const lane of list) {
+    if (!best || (lane.score ?? 0) > (best.score ?? 0)) best = lane;
+  }
+  return best;
+}
+
 export function createAttackLaneTracker(options = {}) {
   const growIn = options.growIn ?? ATTACK_LANE.growIn;
   const targetTau = options.targetTau ?? ATTACK_LANE.targetTau;
@@ -24,6 +45,7 @@ export function createAttackLaneTracker(options = {}) {
   let holdSeconds = options.hold ?? ATTACK_LANE.hold;
   const maxBlur = options.maxBlur ?? ATTACK_LANE.maxBlur;
   const pulseDuration = options.pulseDuration ?? ATTACK_LANE.pulseDuration;
+  const bestTau = options.bestTau ?? ATTACK_LANE.bestTau;
   const entries = new Map();
   let pulses = [];
 
@@ -70,6 +92,7 @@ export function createAttackLaneTracker(options = {}) {
           growth: 0,
           alpha: 0,
           blur: 0,
+          best: 0,
           hold: holdSeconds,
         };
         entries.set(key, e);
@@ -114,6 +137,26 @@ export function createAttackLaneTracker(options = {}) {
       }
       if (e.alpha <= 0.01 && e.hold <= 0) entries.delete(key);
     }
+    // Best-lane handover: the top scorer eases to 1 while the rest ease to 0,
+    // so the highlight rolls from the old lane to the new one instead of
+    // jumping. Strictly the live team's lanes — fading ghosts never win.
+    let bestKey = null;
+    if (state?.active) {
+      let bestScore = -Infinity;
+      for (const [key, e] of entries) {
+        if (e.team !== team || e.alpha <= 0.01) continue;
+        if (e.score > bestScore) {
+          bestScore = e.score;
+          bestKey = key;
+        }
+      }
+    }
+    if (step > 0) {
+      const kb = 1 - Math.exp(-step / bestTau);
+      for (const e of entries.values()) {
+        e.best += ((e.key === bestKey ? 1 : 0) - e.best) * kb;
+      }
+    }
 
     for (const p of pulses) p.age += step;
     pulses = pulses.filter((p) => p.age < p.duration);
@@ -151,6 +194,7 @@ export function createAttackLaneTracker(options = {}) {
         growth: smoothstep(e.growth),
         alpha: clamp01(e.alpha),
         blur: e.blur,
+        best: clamp01(e.best),
         pulses: byLane.get(e.index) ?? [],
       }));
   }

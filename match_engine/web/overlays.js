@@ -1,9 +1,10 @@
 // Canvas drawing for the team overlays: heatmap, offside line, broadcast analysis.
 
 import { smoothstep } from './easing.js';
-import { PITCH } from './analysis.js';
+import { PITCH, ROLE } from './analysis.js';
 import { networkLevel } from './graphs.js';
-import { NETWORK_COLORS, TEAM_RGB } from './brand.js';
+import { TEAM_RGB } from './brand.js';
+import { selectBestLane } from './attackLanes.js';
 
 // Screen-space hit targets for the pass-lane destination chips. The app reads
 // this after each frame so a chip can open the receiver's player panel.
@@ -46,17 +47,27 @@ function buildHeatLut(stops) {
 }
 
 const HEAT_LUTS = [buildHeatLut(HOME_HEAT), buildHeatLut(AWAY_HEAT)];
-const heatCaches = [
-  { canvas: null, ctx: null, version: -1, cols: 0, rows: 0,
-    hexCanvas: null, hexCtx: null, hexVersion: -1, hexW: 0, hexH: 0 },
-  { canvas: null, ctx: null, version: -1, cols: 0, rows: 0,
-    hexCanvas: null, hexCtx: null, hexVersion: -1, hexW: 0, hexH: 0 },
-];
+// Offscreen rasters keyed by grid identity, not team slot: the main pitch can
+// draw a team wash and a single-player grid under the same team colour, and a
+// slot cache would serve one grid's raster for the other whenever their
+// versions coincided. Entries die with their grids; only drawn grids allocate.
+const heatCaches = new WeakMap();
+function heatCacheFor(heat) {
+  let cache = heatCaches.get(heat);
+  if (!cache) {
+    cache = {
+      canvas: null, ctx: null, version: -1, cols: 0, rows: 0,
+      hexCanvas: null, hexCtx: null, hexVersion: -1, hexW: 0, hexH: 0,
+    };
+    heatCaches.set(heat, cache);
+  }
+  return cache;
+}
 
 export function drawHeatmap(ctx, rect, heat, team, alpha = 1, variant = 'raster') {
   if (!heat || heat.max <= 0 || alpha <= 0.01) return;
   const slot = team === 1 ? 1 : 0;
-  const cache = heatCaches[slot];
+  const cache = heatCacheFor(heat);
   if (variant === 'hexbin') {
     const w = Math.max(1, Math.round(rect.w));
     const h = Math.max(1, Math.round(rect.h));
@@ -142,16 +153,26 @@ export function drawHeatmap(ctx, rect, heat, team, alpha = 1, variant = 'raster'
   ctx.restore();
 }
 
-export function drawOffsideLine(ctx, toScreen, x, alpha, top, bottom) {
+/**
+ * The offside line: a red dashed vertical at world `x`. `options.growth`
+ * (0..1, default 1) expands it from the centre spot outward in both
+ * directions, so the entrance reads as the line unfolding onto the pitch.
+ */
+export function drawOffsideLine(ctx, toScreen, x, alpha, top, bottom, options = {}) {
   if (!Number.isFinite(x) || alpha <= 0.01) return;
+  const growth = options?.growth === undefined ? 1 : Math.max(0, Math.min(1, options.growth));
+  if (growth <= 0.01) return;
+  const eased = growth * growth * (3 - 2 * growth);
+  const mid = (top + bottom) / 2;
+  const half = ((bottom - top) / 2) * eased;
   const [sx] = toScreen(x, 0);
   ctx.save();
   ctx.setLineDash([7, 7]);
   ctx.strokeStyle = `rgba(214, 58, 63, ${(0.55 * alpha).toFixed(3)})`;
   ctx.lineWidth = 1.2;
   ctx.beginPath();
-  ctx.moveTo(sx, top);
-  ctx.lineTo(sx, bottom);
+  ctx.moveTo(sx, mid - half);
+  ctx.lineTo(sx, mid + half);
   ctx.stroke();
   ctx.restore();
 }
@@ -646,17 +667,28 @@ export function drawFrozenFrame(ctx, toScreen, frame, outerAlpha = 1) {
   for (const p of frame.players ?? []) {
     const [sx, sy] = toScreen(p.x, p.y);
     const rgb = TEAM_RGB[p.team === 1 ? 'away' : 'home'].join(',');
+    const isGk = p.role === ROLE.GK || p.shirt === 1;
+    const traceGhost = () => {
+      ctx.beginPath();
+      if (!isGk) {
+        ctx.arc(sx, sy, 7, 0, Math.PI * 2);
+        return;
+      }
+      const h = 8.4;
+      ctx.moveTo(sx, sy - h);
+      ctx.lineTo(sx + h * 0.94, sy + h * 0.62);
+      ctx.lineTo(sx - h * 0.94, sy + h * 0.62);
+      ctx.closePath();
+    };
     ctx.globalAlpha = 0.16 * outerAlpha;
     ctx.fillStyle = `rgba(${rgb},1)`;
-    ctx.beginPath();
-    ctx.arc(sx, sy, 7, 0, Math.PI * 2);
+    traceGhost();
     ctx.fill();
     ctx.globalAlpha = 0.55 * outerAlpha;
     ctx.strokeStyle = `rgba(${rgb},1)`;
     ctx.lineWidth = 1.1;
     ctx.setLineDash([3, 3]);
-    ctx.beginPath();
-    ctx.arc(sx, sy, 7, 0, Math.PI * 2);
+    traceGhost();
     ctx.stroke();
     if (Number.isFinite(p.shirt)) {
       ctx.globalAlpha = 0.72 * outerAlpha;
@@ -756,13 +788,67 @@ export function drawCelebrationFx(ctx, toScreen, fx) {
   ctx.restore();
 }
 
+// ── Shared lane look: team palette + glow band ────────────────
+// Attacking lanes and the run-space highlight share one style: the owning
+// team's colour with light/pale ramps mixed toward white.
+
+/** Barely-visible multiplier for the non-best same-team lanes. */
+const INACTIVE_LANE_DIM = 0.14;
+
+/** Team palette as CSS triplets: base, light (45% to white), pale (75%). */
+function lanePalette(team) {
+  const base = TEAM_RGB[team === 1 ? 'away' : 'home'];
+  const mix = (t) => base.map((c) => Math.round(c + (255 - c) * t)).join(',');
+  return { base: base.join(','), light: mix(0.45), pale: mix(0.75) };
+}
+
+// Glowing rounded outline + directional area wash for one lane band.
+// `geom` is world { x0, tipX, y0, y1 }; `pal` is a lanePalette.
+function drawLaneGlowBand(ctx, toScreen, geom, pal, alpha) {
+  const [bx0, byTop] = toScreen(geom.x0, geom.y1);
+  const [bx1, byBottom] = toScreen(geom.tipX, geom.y0);
+  const x = Math.min(bx0, bx1);
+  const y = Math.min(byTop, byBottom);
+  const w = Math.abs(bx1 - bx0);
+  const h = Math.abs(byBottom - byTop);
+  if (w < 2 || h < 2 || alpha <= 0.01) return;
+  // Area wash: quiet at halfway, brighter toward the tip.
+  const wash = ctx.createLinearGradient(bx0, 0, bx1, 0);
+  wash.addColorStop(0, `rgba(${pal.base},0)`);
+  wash.addColorStop(1, `rgba(${pal.base},0.14)`);
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = wash;
+  ctx.fillRect(x, y, w, h);
+  const trace = () => {
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, w, h, 6);
+    else ctx.rect(x, y, w, h);
+  };
+  // Glow pass, then the bright core.
+  ctx.save();
+  ctx.globalAlpha = alpha * 0.8;
+  ctx.shadowColor = `rgba(${pal.base},0.9)`;
+  ctx.shadowBlur = 14;
+  ctx.strokeStyle = `rgba(${pal.light},0.75)`;
+  ctx.lineWidth = 2.2;
+  trace();
+  ctx.stroke();
+  ctx.restore();
+  ctx.globalAlpha = alpha * 0.9;
+  ctx.strokeStyle = `rgba(${pal.pale},0.9)`;
+  ctx.lineWidth = 1;
+  trace();
+  ctx.stroke();
+}
+
 // ── Attack lanes (four horizontal channels on the attacked half) ──
 /**
- * Draw the possession team's four attacking channels. Each lane is a faint
- * band with a glowing centre line; brightness comes from the carrier's
- * projected momentum plus the best viable pass into that band. Lanes grow
- * from the halfway line toward the goal and carry a bright pulse after a
- * completed pass. No arrowheads: the lane itself is the message.
+ * Draw the possession team's attacking channels. Only the single
+ * best-conversion lane burns bright — glowing centre line, glowing outline
+ * and area wash, all in the possession team's colour; the other bands stay
+ * tracked but dim to barely visible so the eye goes straight to the answer.
+ * Lanes grow from the halfway line toward the goal and carry a bright pulse
+ * after a completed pass. No arrowheads: the lane itself is the message.
  */
 export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 'classic', activeTeam = null, resolveTarget = null) {
   laneTargetHits.length = 0;
@@ -773,12 +859,21 @@ export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 
   clipPitch(ctx, toScreen);
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  // Weakest first: the projected lane's glow stays on top.
+  // Weakest first: the best lane's glow stays on top.
   const ordered = [...visible].sort((a, b) => (a.score ?? 0) - (b.score ?? 0));
+  const best = selectBestLane(visible, activeTeam);
   for (const lane of ordered) {
     const ghost = Number.isFinite(activeTeam) && Number.isFinite(lane.team) && lane.team !== activeTeam;
-    const a = (lane.alpha ?? 1) * outerAlpha * (ghost ? 0.32 : 1);
+    const isBest = lane === best;
+    // Best weight from the tracker eases 0→1 across a handover, so the
+    // highlight rolls between lanes; raw lane lists without it fall back to
+    // binary. One lane burns; the rest dim to barely visible. Ghosts keep
+    // their handover alpha and their old team colour.
+    const bw = Number.isFinite(lane.best) ? Math.min(1, Math.max(0, lane.best)) : (isBest ? 1 : 0);
+    const dim = ghost ? 0.32 : INACTIVE_LANE_DIM + (1 - INACTIVE_LANE_DIM) * bw;
+    const a = (lane.alpha ?? 1) * outerAlpha * dim;
     if (a <= 0.01) continue;
+    const pal = lanePalette(Number.isFinite(lane.team) ? lane.team : activeTeam);
     if (lane.blur > 0.05) {
       try { ctx.filter = `blur(${lane.blur.toFixed(2)}px)`; } catch { /* ignore */ }
     } else {
@@ -795,9 +890,9 @@ export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 
     const [bx0, byTop] = toScreen(lane.x0, lane.y1);
     const [bx1, byBottom] = toScreen(tipX, lane.y0);
     const band = ctx.createLinearGradient(sx0, sy, sxTip, syTip);
-    band.addColorStop(0, 'rgba(82,180,245,0)');
-    band.addColorStop(0.45, 'rgba(82,180,245,0.55)');
-    band.addColorStop(1, 'rgba(140,198,251,1)');
+    band.addColorStop(0, `rgba(${pal.base},0)`);
+    band.addColorStop(0.45, `rgba(${pal.base},0.55)`);
+    band.addColorStop(1, `rgba(${pal.light},1)`);
     ctx.globalAlpha = a * (0.035 + 0.085 * score);
     ctx.fillStyle = band;
     ctx.fillRect(
@@ -810,7 +905,7 @@ export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 
     // 2. Internal channel boundaries: dashed, so they never read as pitch
     // markings. Touchline edges are left to the pitch itself.
     ctx.globalAlpha = a * (0.03 + 0.05 * score);
-    ctx.strokeStyle = 'rgba(82,180,245,1)';
+    ctx.strokeStyle = `rgba(${pal.base},1)`;
     ctx.lineWidth = 1;
     ctx.setLineDash([10, 12]);
     for (const edgeY of [lane.y0, lane.y1]) {
@@ -827,9 +922,9 @@ export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 
     // 3. Glow under-stroke, then the bright core. Both fade in from halfway
     // so the channel grows out of the line rather than starting abruptly.
     const line = ctx.createLinearGradient(sx0, sy, sxTip, syTip);
-    line.addColorStop(0, 'rgba(82,180,245,0.12)');
-    line.addColorStop(0.35, 'rgba(82,180,245,0.8)');
-    line.addColorStop(1, 'rgba(187,223,253,1)');
+    line.addColorStop(0, `rgba(${pal.base},0.12)`);
+    line.addColorStop(0.35, `rgba(${pal.base},0.8)`);
+    line.addColorStop(1, `rgba(${pal.pale},1)`);
     ctx.strokeStyle = line;
     ctx.globalAlpha = a * (0.06 + 0.17 * score);
     ctx.lineWidth = 5 + 5 * score;
@@ -844,16 +939,11 @@ export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 
     ctx.lineTo(sxTip, syTip);
     ctx.stroke();
 
-    // 3a. Ghost identity stripe: a dim lane from the previous possession
-    // keeps its team colour so the handover is readable at a glance.
-    if (ghost) {
-      ctx.globalAlpha = a * 0.55;
-      ctx.strokeStyle = `rgba(${TEAM_RGB[lane.team === 1 ? 'away' : 'home'].join(',')},1)`;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(sx0, sy - 3);
-      ctx.lineTo(sxTip, sy - 3);
-      ctx.stroke();
+    // 3a. Best-lane glow: the glowing outline and area wash roll out with the
+    // best weight and roll down as the lane loses the highlight. Ghost lanes
+    // carry their old team colour in the band itself, so no stripe is needed.
+    if (!ghost && bw > 0.02) {
+      drawLaneGlowBand(ctx, toScreen, { x0: lane.x0, tipX, y0: lane.y0, y1: lane.y1 }, pal, a * bw);
     }
 
     // 3b. Ghost trail: three fading echoes behind the leading edge, so the
@@ -874,25 +964,25 @@ export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 
     // 4. Soft leading cap: the lane arrives rather than stopping dead.
     const headR = 5 + 8 * score;
     const head = ctx.createRadialGradient(sxTip, syTip, 0, sxTip, syTip, headR);
-    head.addColorStop(0, 'rgba(140,198,251,0.55)');
-    head.addColorStop(1, 'rgba(82,180,245,0)');
+    head.addColorStop(0, `rgba(${pal.light},0.55)`);
+    head.addColorStop(1, `rgba(${pal.base},0)`);
     ctx.globalAlpha = a * (0.12 + 0.22 * score);
     ctx.fillStyle = head;
     ctx.beginPath();
     ctx.arc(sxTip, syTip, headR, 0, Math.PI * 2);
     ctx.fill();
 
-    // 4b. Corridor variant: name the pass destination at the end of the lane
-    // instead of animating an unexplained glowing dot.
-    if (variant === 'corridor' && lane.target) {
+    // 4b. Corridor variant: name the pass destination at the end of the lane.
+    // The chip crossfades with the best weight; hits stay on the binary best.
+    if (!ghost && bw > 0.02 && variant === 'corridor' && lane.target) {
       const live = resolveTarget ? resolveTarget(lane.target) : null;
       const targetX = Number.isFinite(live?.x) ? live.x : lane.target.x;
       const targetY = Number.isFinite(live?.y) ? live.y : lane.target.y;
       const [tx, ty] = toScreen(targetX, targetY);
       const [px, py] = toScreen(lane.target.x, lane.target.y);
       if (Math.hypot(tx - px, ty - py) > 3) {
-        ctx.globalAlpha = a * 0.18;
-        ctx.strokeStyle = 'rgba(140,198,251,0.8)';
+        ctx.globalAlpha = a * 0.18 * bw;
+        ctx.strokeStyle = `rgba(${pal.light},0.8)`;
         ctx.lineWidth = 1;
         ctx.setLineDash([2, 4]);
         ctx.beginPath();
@@ -901,9 +991,9 @@ export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 
         ctx.stroke();
         ctx.setLineDash([]);
       }
-      ctx.globalAlpha = a * 0.9;
+      ctx.globalAlpha = a * 0.9 * bw;
       ctx.fillStyle = 'rgba(23, 20, 55, 0.82)';
-      ctx.strokeStyle = 'rgba(140,198,251,0.9)';
+      ctx.strokeStyle = `rgba(${pal.light},0.9)`;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.arc(tx, ty, 8, 0, Math.PI * 2);
@@ -916,11 +1006,11 @@ export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 
         ctx.textBaseline = 'middle';
         ctx.fillText(String(lane.target.shirt), tx, ty - 2);
         if (Number.isFinite(lane.target.p)) {
-          ctx.fillStyle = 'rgba(140,198,251,0.92)';
+          ctx.fillStyle = `rgba(${pal.light},0.92)`;
           ctx.font = '600 6.5px ui-sans-serif, Manrope, system-ui, sans-serif';
           ctx.fillText(`${Math.round(lane.target.p * 100)}%`, tx, ty + 6);
         }
-        laneTargetHits.push({
+        if (isBest) laneTargetHits.push({
           x: tx,
           y: ty,
           shirt: lane.target.shirt,
@@ -931,9 +1021,9 @@ export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 
     }
 
     // 5. Projection marker: where the carrier's velocity and acceleration put
-    // him in ~1.8 s. A scan line plus a soft bead makes the brightest lane
+    // him in ~1.8 s. A scan line across the band makes the brightest lane
     // answer "where is he going next?", not just "which lane is he in?".
-    const pp = lane.projected ? lane.projectedPoint : null;
+    const pp = !ghost && bw > 0.02 && lane.projected ? lane.projectedPoint : null;
     if (pp) {
       const minX = Math.min(lane.x0, lane.x1);
       const maxX = Math.max(lane.x0, lane.x1);
@@ -942,8 +1032,8 @@ export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 
         // Scan line across the band.
         const [, vy0] = toScreen(pp.x, lane.y0);
         const [, vy1] = toScreen(pp.x, lane.y1);
-        ctx.globalAlpha = a * (0.08 + 0.12 * score);
-        ctx.strokeStyle = 'rgba(187,223,253,1)';
+        ctx.globalAlpha = a * (0.08 + 0.12 * score) * bw;
+        ctx.strokeStyle = `rgba(${pal.pale},1)`;
         ctx.lineWidth = 1;
         ctx.setLineDash([3, 5]);
         ctx.beginPath();
@@ -951,53 +1041,7 @@ export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 
         ctx.lineTo(mx, vy1);
         ctx.stroke();
         ctx.setLineDash([]);
-        // Soft bead on the centre line.
-        const pr = 10 + 10 * score;
-        const bead = ctx.createRadialGradient(mx, my, 0, mx, my, pr);
-        bead.addColorStop(0, 'rgba(217,238,253,0.9)');
-        bead.addColorStop(0.4, 'rgba(104,189,249,0.45)');
-        bead.addColorStop(1, 'rgba(82,180,245,0)');
-        ctx.globalAlpha = a * (0.25 + 0.3 * score);
-        ctx.fillStyle = bead;
-        ctx.beginPath();
-        ctx.arc(mx, my, pr, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.globalAlpha = a * (0.55 + 0.3 * score);
-        ctx.fillStyle = 'rgba(239,248,254,1)';
-        ctx.beginPath();
-        ctx.arc(mx, my, 2.4 + 1.6 * score, 0, Math.PI * 2);
-        ctx.fill();
       }
-    }
-
-    // 6. Pass pulses: a bright bead running from the ball to the reception.
-    // `pulse-free` and `corridor` skip the glowing dots; the lane itself
-    // already encodes the probability.
-    const showPulses = variant === 'classic';
-    if (showPulses) for (const p of lane.pulses ?? []) {
-      const u = Math.min(1, Math.max(0, p.progress ?? 0));
-      const pxWorld = p.fromX + (p.toX - p.fromX) * u;
-      const [px, py] = toScreen(pxWorld, y);
-      const dirSign = Math.sign(p.toX - p.fromX) || 1;
-      const [tx, ty] = toScreen(pxWorld - dirSign * 2.8, y);
-      // Comet tail.
-      ctx.globalAlpha = a * 0.3 * Math.sin(Math.PI * u);
-      ctx.strokeStyle = 'rgba(140,198,251,1)';
-      ctx.lineWidth = 2.4;
-      ctx.beginPath();
-      ctx.moveTo(tx, ty);
-      ctx.lineTo(px, py);
-      ctx.stroke();
-      // Halo + core bead.
-      ctx.globalAlpha = a * 0.16 * Math.sin(Math.PI * u);
-      ctx.fillStyle = 'rgba(140,198,251,1)';
-      ctx.beginPath();
-      ctx.arc(px, py, 9, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.globalAlpha = a * 0.72 * Math.sin(Math.PI * u);
-      ctx.beginPath();
-      ctx.arc(px, py, 3.2, 0, Math.PI * 2);
-      ctx.fill();
     }
   }
   ctx.filter = 'none';
@@ -1005,16 +1049,43 @@ export function drawAttackLanes(ctx, toScreen, lanes, outerAlpha = 1, variant = 
   ctx.restore();
 }
 
-// ── Attack channels (thick curved run arrows) ───────────────────
-export function drawAttackChannels(ctx, toScreen, channels, outerAlpha = 1, variant = 'classic') {
+// ── Attack channels (run arrows + landing washes) ─────────────────
+export function drawAttackChannels(ctx, toScreen, channels, outerAlpha = 1, variant = 'classic', activeTeam = null) {
   if (!channels || channels.length === 0 || outerAlpha <= 0.01) return;
+  // Rank the live team's runs: only the most and next-most impactful read as
+  // channels. The best burns at full strength; the second is clearly dimmer;
+  // anything beyond them (and old-possession ghosts) fades well back so the
+  // eye goes to the two runs that matter.
+  const live = [];
+  const ghosts = [];
+  for (const ch of channels) {
+    if (!ch || !ch.from || !ch.to) continue;
+    const team = Number.isFinite(ch.player?.team) ? ch.player.team : null;
+    if (Number.isFinite(activeTeam) && team !== null && team !== activeTeam) ghosts.push(ch);
+    else live.push(ch);
+  }
+  const weightOf = (ch) => (ch.score ?? 0) * (ch.alpha ?? 1);
+  live.sort((a, b) => weightOf(b) - weightOf(a));
+  const best = live[0] ?? null;
+  const second = live[1] ?? null;
+  const SECOND_DIM = 0.46;
+  const REST_DIM = 0.14;
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
   for (const ch of channels) {
     if (!ch.from || !ch.to) continue;
-    const a = (ch.alpha ?? 1) * outerAlpha;
+    let rank = REST_DIM;
+    if (ch === best) rank = 1;
+    else if (ch === second) rank = SECOND_DIM;
+    else if (ghosts.includes(ch)) rank = 0.3;
+    const a = (ch.alpha ?? 1) * outerAlpha * rank;
     if (a <= 0.01) continue;
+    // The `arrows` default paints in the runner's team colour; the lab
+    // alternates keep their signature pink.
+    const chTeam = Number.isFinite(ch.player?.team) ? ch.player.team
+      : Number.isFinite(activeTeam) ? activeTeam : 0;
+    const ink = variant === 'arrows' ? lanePalette(chTeam).base : '200,97,209';
     if (ch.blur > 0.05) {
       try { ctx.filter = `blur(${ch.blur.toFixed(2)}px)`; } catch { /* ignore */ }
     } else {
@@ -1033,7 +1104,7 @@ export function drawAttackChannels(ctx, toScreen, channels, outerAlpha = 1, vari
     const len = Math.hypot(dx, dy) || 1;
     const nx = -dy / len;
     const ny = dx / len;
-    const curve = (ch.curve ?? 0) * g;
+    const curve = variant === 'arrows' ? 0 : (ch.curve ?? 0) * g;
     const control = {
       x: (ch.from.x + tip.x) / 2 + nx * curve,
       y: (ch.from.y + tip.y) / 2 + ny * curve,
@@ -1044,7 +1115,7 @@ export function drawAttackChannels(ctx, toScreen, channels, outerAlpha = 1, vari
     // Soft glow pass.
     if (variant !== 'heat-landing') {
       ctx.globalAlpha = a * (0.09 + 0.08 * score);
-      ctx.strokeStyle = 'rgba(200,97,209,1)';
+      ctx.strokeStyle = `rgba(${ink},1)`;
       ctx.lineWidth = width * 1.9;
       ctx.beginPath();
       ctx.moveTo(fx, fy);
@@ -1112,7 +1183,7 @@ export function drawAttackChannels(ctx, toScreen, channels, outerAlpha = 1, vari
       ctx.lineTo(tx - ux * head - uy * 4, ty - uy * head + ux * 4);
       ctx.lineTo(tx - ux * head + uy * 4, ty - uy * head - ux * 4);
       ctx.closePath();
-      ctx.fillStyle = 'rgba(200,97,209,1)';
+      ctx.fillStyle = `rgba(${ink},1)`;
       ctx.fill();
     }
     // Anchor ring: the run belongs to this player.
@@ -1120,7 +1191,7 @@ export function drawAttackChannels(ctx, toScreen, channels, outerAlpha = 1, vari
       ctx.globalAlpha = a * 0.22;
       ctx.beginPath();
       ctx.arc(fx, fy, 7 + 1.5 * g, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(200,97,209,1)';
+      ctx.strokeStyle = `rgba(${ink},1)`;
       ctx.lineWidth = 1;
       ctx.stroke();
     }
@@ -1128,7 +1199,7 @@ export function drawAttackChannels(ctx, toScreen, channels, outerAlpha = 1, vari
     // Lane landing: tint the destination channel and pulse gold where the
     // run arrives. Cyan lanes answer "where can the ball go?"; gold landings
     // answer "where should this man arrive?".
-    if (ch.landing && variant !== 'minimal') {
+    if (ch.landing && variant !== 'minimal' && variant !== 'arrows') {
       const l = ch.landing;
       const lg = Math.max(0.15, g);
       // Anchor the glow to the arrow tip, not the raw sampled target: the
@@ -1186,43 +1257,183 @@ export function drawAttackChannels(ctx, toScreen, channels, outerAlpha = 1, vari
   ctx.restore();
 }
 
+/**
+ * Run-space highlight: the original landing-lane treatment for the two most
+ * impactful runs. Each lane is the full horizontal attacking channel, grown
+ * from halfway toward the goal with the same glowing outline + area wash as
+ * the best passing lane, in the attacking team's colour. The best run burns
+ * at full strength; the second is clearly dimmer. The selector already
+ * decides which two runs matter from gaps, defender proximity, angles and
+ * situation; this function only paints that ranking. Part of the `arrows`
+ * default; the lab alternates stay pure. Returns the best lane index, or null.
+ */
+export function drawRunSpaceLane(ctx, toScreen, channels, outerAlpha = 1, activeTeam = null) {
+  if (!channels || channels.length === 0 || outerAlpha <= 0.01) return null;
+  const ranked = channels
+    .filter((ch) => ch && ch.landing && (ch.alpha ?? 1) * outerAlpha > 0.01)
+    .sort((a, b) => ((b.score ?? 0) * (b.alpha ?? 1)) - ((a.score ?? 0) * (a.alpha ?? 1)))
+    .slice(0, 2);
+  if (ranked.length === 0) return null;
+  const drawnLanes = new Set();
+  ctx.save();
+  clipPitch(ctx, toScreen);
+  for (let i = 0; i < ranked.length; i++) {
+    const ch = ranked[i];
+    const l = ch.landing;
+    // Two runners can land in the same band: the lane is already on screen,
+    // so the dimmer duplicate would only muddy the bright wash.
+    const laneKey = `${l.y0}:${l.y1}:${l.x0}:${l.x1}`;
+    if (drawnLanes.has(laneKey)) continue;
+    drawnLanes.add(laneKey);
+    const team = Number.isFinite(activeTeam) ? activeTeam
+      : Number.isFinite(ch.player?.team) ? ch.player.team : 0;
+    const g = ch.growth ?? 1;
+    const tipX = l.x0 + (l.x1 - l.x0) * g;
+    const alpha = (ch.alpha ?? 1) * outerAlpha * (i === 0 ? 1 : 0.46);
+    drawLaneGlowBand(ctx, toScreen, { x0: l.x0, tipX, y0: l.y0, y1: l.y1 },
+      lanePalette(team), alpha);
+  }
+  ctx.restore();
+  return ranked[0].landing.lane ?? null;
+}
+
+// ── Dribble-gap triangle ────────────────────────────────
+/**
+ * The live dribble zone: carrier plus the two defenders either side of the
+ * largest gap ahead. Every vertex keeps its own team's primary colour — the
+ * dribbler in his blue/pink, the two defenders in theirs — so the triangle
+ * reads as an attacker against a defence, not as one team-coloured shape.
+ * Dashed edges blend between the endpoint colours; the area wash originates
+ * at the carrier and dissolves toward the defender line. `zone` is the
+ * tracker output `{ a, d1, d2, alpha, team }` in world metres; a missing
+ * vertex team falls back to the possession team so old callers still draw.
+ */
+export function drawDribbleZone(ctx, toScreen, zone, outerAlpha = 1, team = 0) {
+  if (!zone || !zone.a || !zone.d1 || !zone.d2) return;
+  const a = (zone.alpha ?? 1) * outerAlpha;
+  if (a <= 0.01) return;
+  const fallbackTeam = Number.isFinite(zone.team) ? zone.team : team;
+  const carrierPal = lanePalette(Number.isFinite(zone.a.team) ? zone.a.team : fallbackTeam);
+  const d1Pal = lanePalette(Number.isFinite(zone.d1.team) ? zone.d1.team : fallbackTeam);
+  const d2Pal = lanePalette(Number.isFinite(zone.d2.team) ? zone.d2.team : fallbackTeam);
+  const [ax, ay] = toScreen(zone.a.x, zone.a.y);
+  const [bx, by] = toScreen(zone.d1.x, zone.d1.y);
+  const [cx, cy] = toScreen(zone.d2.x, zone.d2.y);
+  ctx.save();
+  clipPitch(ctx, toScreen);
+  ctx.lineJoin = 'round';
+  const trace = () => {
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(bx, by);
+    ctx.lineTo(cx, cy);
+    ctx.closePath();
+  };
+  // Area fill originates at the carrier and dissolves toward the defender
+  // line: the wash reads as space opening in front of the attacker, not as a
+  // shape owned by the defence.
+  const baseX = (bx + cx) / 2;
+  const baseY = (by + cy) / 2;
+  const wash = ctx.createLinearGradient(ax, ay, baseX, baseY);
+  wash.addColorStop(0, `rgba(${carrierPal.base},0.17)`);
+  wash.addColorStop(0.6, `rgba(${d1Pal.base},0.07)`);
+  wash.addColorStop(1, `rgba(${d1Pal.base},0.02)`);
+  ctx.globalAlpha = a;
+  ctx.fillStyle = wash;
+  trace();
+  ctx.fill();
+  // Dashed edges are gradients between the two endpoint teams: carrier →
+  // defender 1, carrier → defender 2, and the defender base. Both passes are
+  // deliberately quiet; the zone is context, not a pitch marking.
+  const edges = [
+    [ax, ay, carrierPal, bx, by, d1Pal],
+    [ax, ay, carrierPal, cx, cy, d2Pal],
+    [bx, by, d1Pal, cx, cy, d2Pal],
+  ];
+  const strokeEdges = (stopAlpha) => {
+    for (const [x1, y1, p1, x2, y2, p2] of edges) {
+      const grad = ctx.createLinearGradient(x1, y1, x2, y2);
+      grad.addColorStop(0, `rgba(${p1.light},${stopAlpha})`);
+      grad.addColorStop(1, `rgba(${p2.light},${stopAlpha})`);
+      ctx.strokeStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
+  };
+  ctx.save();
+  ctx.setLineDash([6, 5]);
+  ctx.globalAlpha = a * 0.3;
+  ctx.shadowColor = `rgba(${carrierPal.base},0.55)`;
+  ctx.shadowBlur = 8;
+  ctx.lineWidth = 1.6;
+  strokeEdges(0.55);
+  ctx.restore();
+  ctx.setLineDash([6, 5]);
+  ctx.globalAlpha = a * 0.52;
+  ctx.lineWidth = 0.95;
+  strokeEdges(0.72);
+  // Vertex boundary: each ring and inner dot carries that player's own team
+  // primary colour. The carrier's marker is larger: it is the zone's origin.
+  ctx.setLineDash([]);
+  for (const [vx, vy, origin, pal] of [
+    [ax, ay, true, carrierPal],
+    [bx, by, false, d1Pal],
+    [cx, cy, false, d2Pal],
+  ]) {
+    ctx.save();
+    ctx.globalAlpha = a * 0.85;
+    ctx.shadowColor = `rgba(${pal.base},0.95)`;
+    ctx.shadowBlur = 10;
+    ctx.beginPath();
+    ctx.arc(vx, vy, origin ? 5.0 : 3.7, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${pal.base},0.22)`;
+    ctx.fill();
+    // The ring carries the team's base colour; the inner dot stays pale so
+    // the corner still reads against a matching team-coloured wash.
+    ctx.strokeStyle = `rgba(${pal.base},${origin ? 0.9 : 0.7})`;
+    ctx.lineWidth = origin ? 1.8 : 1.3;
+    ctx.stroke();
+    ctx.restore();
+    ctx.globalAlpha = a;
+    ctx.fillStyle = `rgba(${pal.pale},1)`;
+    ctx.beginPath();
+    ctx.arc(vx, vy, origin ? 2.3 : 1.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
 // ── Passing network (on-pitch, live player positions) ───────────
-// Unit webs: defenders, midfielders and attackers each own an independent
-// network in the possession team's colours — DEF teal, MID violet, ATT rose.
-// Link strength steps up a per-unit pass ladder (DEF 1/4/10/22, MID 1/3/8/18,
-// FWD 1/2/5/12); cross-unit passes never form a wire.
-/** Unit link colours as [r, g, b]: DEF primary, MID purple, FWD secondary. */
-export const NETWORK_UNIT_COLORS = Object.freeze({
-  def: Object.freeze([82, 180, 245]),
-  mid: Object.freeze([142, 95, 236]),
-  fwd: Object.freeze([200, 97, 209]),
-});
+// One pass spine: the outfield nodes are ordered from own goal to the
+// attacked goal and only consecutive nodes are connected, so four players
+// read a—b—c—d rather than a fully connected clique. The spine is drawn in
+// the possession team's colour (home blue, away pink) from the first frame;
+// the phase sequencer still spotlights DEF, MID, FWD, then the whole team by
+// dimming each link through its deeper endpoint's unit. Only passes between
+// the two consecutive players thicken that link; everything else leaves the
+// layer untouched. Link strength steps up a per-unit pass ladder
+// (DEF 1/4/10/22, MID 1/3/8/18, FWD 1/2/5/12).
 
-/** Unit link colours as CSS hex (legend / lab use): DEF primary, MID purple, FWD secondary. */
-export const NETWORK_UNIT_CSS = Object.freeze({
-  def: NETWORK_COLORS.def,
-  mid: NETWORK_COLORS.mid,
-  fwd: NETWORK_COLORS.fwd,
-});
-
-// Tiered link styles per strength level 0–4: a clearly visible very light
-// baseline thread for pairs that have yet to combine, then four steps up the
-// unit's pass ladder as they keep exchanging the ball. Mesh stays legible
-// because the baseline is light and only real channels reach full strength;
-// outlet wires run brighter with a glow pass.
+// Tiered link styles per strength level 0–4: a clearly visible baseline
+// thread for unit pairs that have yet to combine, then four steps up the
+// unit's pass ladder as they keep exchanging the ball. The top two mesh tiers
+// run much thicker and brighter with a glow pass, so frequently-used channels
+// stand out from the quiet web; outlet wires always carry a glow pass.
 const NETWORK_MESH_STYLE = Object.freeze([
-  Object.freeze({ alpha: 0.13, width: 1.0 }),
-  Object.freeze({ alpha: 0.22, width: 1.25 }),
-  Object.freeze({ alpha: 0.32, width: 1.65 }),
-  Object.freeze({ alpha: 0.44, width: 2.15 }),
-  Object.freeze({ alpha: 0.58, width: 2.8 }),
+  Object.freeze({ alpha: 0.3, width: 1.25 }),
+  Object.freeze({ alpha: 0.42, width: 1.6 }),
+  Object.freeze({ alpha: 0.56, width: 2.1 }),
+  Object.freeze({ alpha: 0.7, width: 3.0 }),
+  Object.freeze({ alpha: 0.88, width: 3.9 }),
 ]);
 const NETWORK_OUTLET_STYLE = Object.freeze([
-  Object.freeze({ alpha: 0.05, width: 0.9 }),
-  Object.freeze({ alpha: 0.135, width: 1.15 }),
-  Object.freeze({ alpha: 0.225, width: 1.55 }),
-  Object.freeze({ alpha: 0.33, width: 2.05 }),
-  Object.freeze({ alpha: 0.47, width: 2.7 }),
+  Object.freeze({ alpha: 0.22, width: 1.15 }),
+  Object.freeze({ alpha: 0.34, width: 1.45 }),
+  Object.freeze({ alpha: 0.48, width: 1.9 }),
+  Object.freeze({ alpha: 0.62, width: 2.4 }),
+  Object.freeze({ alpha: 0.8, width: 3.1 }),
 ]);
 
 const NETWORK_FADE_IN_TAU = 0.2;
@@ -1232,18 +1443,20 @@ const NETWORK_EASE_TAU = 0.25;
 function networkTarget(unit, n, outlet) {
   const table = outlet ? NETWORK_OUTLET_STYLE : NETWORK_MESH_STYLE;
   const level = networkLevel(unit ?? 'mid', n ?? 0);
-  return table[Math.max(0, Math.min(table.length - 1, level))];
+  const style = table[Math.max(0, Math.min(table.length - 1, level))];
+  return { alpha: style.alpha, width: style.width, level };
 }
 
-function networkRgbFor(unit, team) {
-  const c = NETWORK_UNIT_COLORS[unit];
-  if (c) return [c[0], c[1], c[2]];
-  return team === 1 ? [47, 129, 247] : [242, 242, 242];
+// The network reads as one team shape: wires, beads and rings all use the
+// possession team's colour.
+function teamNetworkRgb(team) {
+  const c = TEAM_RGB[team === 1 ? 'away' : 'home'];
+  return [c[0], c[1], c[2]];
 }
 
 /**
  * Per-link fade state so formation changes morph instead of popping: new
- * wires fade in, removed or cross-unit wires fade out, and surviving wires
+ * spine links fade in, links cut by a reorder fade out, and surviving wires
  * ease their width/brightness/colour toward the new tier.
  */
 export function createNetworkFade() {
@@ -1257,9 +1470,13 @@ export function createNetworkFade() {
     const kOut = 1 - Math.exp(-step / NETWORK_FADE_OUT_TAU);
     const kEase = 1 - Math.exp(-step / NETWORK_EASE_TAU);
     const seen = new Set();
+    // The first frame of a possession paints the base web at full strength:
+    // there is no pass or ramp to wait for. Later additions (a regroup, a
+    // promoted winger) still fade in.
+    const fresh = state.size === 0;
     const targetOf = (l) => {
       const t = networkTarget(l.unit, l.n, outlet);
-      return { alpha: t.alpha, width: t.width, rgb: networkRgbFor(l.unit, team) };
+      return { alpha: t.alpha, width: t.width, level: t.level, rgb: teamNetworkRgb(team) };
     };
     for (const l of links ?? []) {
       if (!l || !l.a || !l.b) continue;
@@ -1269,14 +1486,15 @@ export function createNetworkFade() {
       const cur = state.get(key);
       if (!cur) {
         state.set(key, {
-          a: l.a, b: l.b, unit: l.unit ?? null,
-          alpha: 0, width: target.width, rgb: target.rgb.slice(),
+          a: l.a, b: l.b, unit: l.unit ?? null, level: target.level,
+          alpha: fresh ? target.alpha : 0, width: target.width, rgb: target.rgb.slice(),
           target,
         });
       } else {
         cur.a = l.a;
         cur.b = l.b;
         cur.unit = l.unit ?? null;
+        cur.level = target.level;
         cur.target = target;
       }
     }
@@ -1302,11 +1520,11 @@ export function createNetworkFade() {
  * `livePositions` maps `team:shirt` to the current pitch position. When
  * present, nodes and links are anchored there, so the network moves with the
  * players instead of sitting on historical average-touch spots. The roster
- * snapshot carries every shirt, grouped into dynamic bands that chain end to
- * end: pairs that have barely exchanged the ball are a light baseline thread,
- * pairs that keep exchanging it thicken into the band's real passing
- * channels, and heavy cross-band pairs earn their own wire. Links arrive
- * sorted weakest-first, so the strongest channel is always drawn on top.
+ * snapshot carries the outfield pass spine, with each node tagged by its
+ * dynamic DEF / MID / FWD band; `options.phase` spotlights one band at a time
+ * (per-unit weights from the phase sequencer, absent = everything lit). Links
+ * arrive sorted weakest-first, so the strongest channel is always drawn on
+ * top.
  */
 export function drawPassingNetwork(
   ctx,
@@ -1320,11 +1538,9 @@ export function drawPassingNetwork(
 ) {
   if (!snapshot || !snapshot.nodes || snapshot.nodes.length === 0 || outerAlpha <= 0.01) return;
   const outlet = snapshot.mode === 'outlet';
-  // Outlet wires describe the current possession window, so they need a live
-  // sequence behind them. The mesh is match-long: its very light baseline web
-  // is already there from the first frame of possession and only thickens as
-  // pairs combine, so it never waits on the streak.
-  if (outlet && (snapshot.streak ?? 0) < 3) return;
+  // Both modes carry the base spine from the first frame of possession;
+  // outlet only changes where link weight comes from, never whether the
+  // network exists.
   const maxTouches = snapshot.maxTouches || 1;
   const fade = options?.fade ?? null;
   const dt = Number.isFinite(options?.dt) ? options.dt : 0;
@@ -1339,12 +1555,16 @@ export function drawPassingNetwork(
     return live ?? null;
   };
   const nodeByKey = new Map(snapshot.nodes.map((n) => [`${n.team}:${n.shirt}`, n]));
-  // Unit webs when the snapshot carries units; otherwise the legacy team
-  // colour keeps old callers rendering exactly as before.
+  // Spine mode when the snapshot carries units; otherwise the legacy log
+  // scale keeps old callers rendering exactly as before.
   const unitMode = snapshot.nodes.some((n) => n.unit === 'def' || n.unit === 'mid' || n.unit === 'fwd');
-  const fallbackRgb = team === 1 ? [47, 129, 247] : [242, 242, 242];
-  const rgbOf = (unit) => NETWORK_UNIT_COLORS[unit] ?? fallbackRgb;
+  const teamRgb = teamNetworkRgb(team);
   const cssOf = (rgb) => `${rgb[0]},${rgb[1]},${rgb[2]}`;
+  // Phase spotlight from the sequencer: per-unit weights (absent = all lit).
+  // A cross-band connector follows its deeper endpoint's unit weight, so the
+  // spine lights from the back line forward.
+  const phase = options?.phase ?? null;
+  const phaseW = (unit) => (!unit || !phase ? 1 : (phase[unit] ?? 1));
   ctx.save();
   ctx.lineCap = 'round';
   // Links first, behind the nodes. Tiered intensity: a pair steps up its
@@ -1357,18 +1577,18 @@ export function drawPassingNetwork(
   }
   const displayLinks = fade
     ? fade.update(snapshot.links ?? [], dt, outlet, team)
-      .map((d) => ({ a: d.a, b: d.b, unit: d.unit, n: 0, alpha: d.alpha, width: d.width, rgb: d.rgb }))
+      .map((d) => ({ a: d.a, b: d.b, unit: d.unit, n: 0, alpha: d.alpha, width: d.width, level: d.level ?? 0, rgb: d.rgb }))
     : (snapshot.links ?? []).map((l) => {
         if (unitMode && l.unit) {
           const t = networkTarget(l.unit, l.n, outlet);
-          return { a: l.a, b: l.b, unit: l.unit, n: l.n, alpha: t.alpha, width: t.width, rgb: rgbOf(l.unit) };
+          return { a: l.a, b: l.b, unit: l.unit, n: l.n, alpha: t.alpha, width: t.width, level: t.level, rgb: teamRgb };
         }
         // Legacy fallback: the old continuous log scale in team colours.
         const logMax = Math.log2(1 + (outlet ? 4 : 8));
         const t = l.n > 0 ? Math.min(1, Math.log2(1 + l.n) / logMax) : 0;
         const alpha = outlet ? 0.15 + 0.5 * t : (l.n > 0 ? 0.05 + 0.5 * t * t : 0.11);
         const width = outlet ? 1.0 + 1.9 * t : (l.n > 0 ? 0.9 + 2.1 * t : 1.0);
-        return { a: l.a, b: l.b, unit: null, n: l.n, alpha, width, rgb: fallbackRgb };
+        return { a: l.a, b: l.b, unit: null, n: l.n, alpha, width, level: 0, rgb: teamRgb };
       });
   // Weakest first so the strongest channel is always drawn on top.
   displayLinks.sort((x, y) => x.alpha - y.alpha);
@@ -1380,15 +1600,18 @@ export function drawPassingNetwork(
     const a = resolve(nodeA);
     const b = resolve(nodeB);
     if (!a || !b) continue;
+    const wireW = Math.max(phaseW(nodeA.unit), phaseW(nodeB.unit));
+    if (wireW <= 0) continue;
     const [ax, ay] = toScreen(a.x, a.y);
     const [bx, by] = toScreen(b.x, b.y);
-    const alpha = l.alpha * outerAlpha;
+    const alpha = l.alpha * outerAlpha * wireW;
     ctx.strokeStyle = `rgba(${cssOf(l.rgb)},1)`;
-    // Outlet mode gets the same glow-under-core treatment as the other live
-    // layers; the mesh keeps its quiet web so it can still read as a whole.
-    if (outlet) {
-      ctx.globalAlpha = alpha * 0.3;
-      ctx.lineWidth = l.width * 2.8;
+    // Outlet wires always get the glow-under-core treatment; mesh wires earn
+    // it at level 3+, so frequently-used spine links read thicker and
+    // brighter than the quiet connectors around them.
+    if (outlet || (l.level ?? 0) >= 3) {
+      ctx.globalAlpha = alpha * (outlet ? 0.3 : 0.35);
+      ctx.lineWidth = l.width * (outlet ? 2.8 : 2.6);
       ctx.beginPath();
       ctx.moveTo(ax, ay);
       ctx.lineTo(bx, by);
@@ -1401,10 +1624,10 @@ export function drawPassingNetwork(
     ctx.lineTo(bx, by);
     ctx.stroke();
   }
-  // Pass pulse: one bead travelling from the passer to the receiver on the
-  // wire that represents the completed pass. Any pair the snapshot links —
-  // same band or earned cross-band — carries the bead in the higher band's
-  // colour.
+  // Pass pulse: one bead travelling from the passer to the receiver in the
+  // team colour, dimmed with the wire when its phase is out of the spotlight.
+  // The spine only pulses along consecutive links; a pass between two
+  // non-adjacent nodes draws no bead and no transient thread.
   if (pulse && nodeByKey.size > 0) {
     const pair = pulse.a < pulse.b ? `${pulse.a}|${pulse.b}` : `${pulse.b}|${pulse.a}`;
     const nodeA = nodeByKey.get(pulse.a);
@@ -1412,23 +1635,20 @@ export function drawPassingNetwork(
     if (nodeA && nodeB) {
       const a = resolve(nodeA);
       const b = resolve(nodeB);
-      if (a && b) {
+      const onWire = pairSet.has(pair);
+      if (a && b && (onWire || !unitMode)) {
         const [ax, ay] = toScreen(a.x, a.y);
         const [bx, by] = toScreen(b.x, b.y);
         const u = smoothstep(pulse.progress ?? 0);
-        const fadeAmt = Math.sin(Math.PI * Math.min(1, Math.max(0, pulse.progress ?? 0)));
+        const wireW = Math.max(phaseW(nodeA.unit), phaseW(nodeB.unit));
+        const fadeAmt = Math.sin(Math.PI * Math.min(1, Math.max(0, pulse.progress ?? 0))) * wireW;
         const px = ax + (bx - ax) * u;
         const py = ay + (by - ay) * u;
-        // Earned cross-band wires bead in the higher band's colour.
-        const rank = (unit) => (unit === 'fwd' ? 2 : unit === 'mid' ? 1 : unit === 'def' ? 0 : -1);
-        const pulseUnit = unitMode
-          ? (rank(nodeA.unit) >= rank(nodeB.unit) ? nodeA.unit ?? nodeB.unit : nodeB.unit)
-          : null;
-        const rgb = cssOf(pulseUnit ? rgbOf(pulseUnit) : fallbackRgb);
-        // Outlet mode only keeps each player's top wire; a completed pass to
-        // any other same-band teammate still deserves a pulse, so give the
-        // bead a transient ghost thread that fades with it.
-        if (!pairSet.has(pair)) {
+        const rgb = cssOf(teamRgb);
+        // Legacy webs can carry a pass that has no retained wire; give the
+        // bead a transient ghost thread so it stays readable. The unit spine
+        // always has its connector already, so nothing extra is drawn.
+        if (!onWire) {
           ctx.globalAlpha = 0.11 * fadeAmt * outerAlpha;
           ctx.strokeStyle = `rgba(${rgb},1)`;
           ctx.lineWidth = 1;
@@ -1454,16 +1674,18 @@ export function drawPassingNetwork(
   for (const n of snapshot.nodes) {
     const liveN = resolve(n);
     if (!liveN) continue;
+    const nodeW = phaseW(n.unit);
+    if (nodeW <= 0) continue;
     const [sx, sy] = toScreen(liveN.x, liveN.y);
     const involvement = n.n > 0 ? Math.sqrt(n.n / maxTouches) : 0;
     const r = 7 + 2.5 * involvement;
-    const rgb = cssOf(unitMode && n.unit ? rgbOf(n.unit) : fallbackRgb);
-    ctx.globalAlpha = (0.1 + 0.1 * involvement) * outerAlpha;
+    const rgb = cssOf(teamRgb);
+    ctx.globalAlpha = (0.1 + 0.1 * involvement) * outerAlpha * nodeW;
     ctx.beginPath();
     ctx.arc(sx, sy, r, 0, Math.PI * 2);
     ctx.fillStyle = `rgba(${rgb},1)`;
     ctx.fill();
-    ctx.globalAlpha = (0.26 + 0.24 * involvement) * outerAlpha;
+    ctx.globalAlpha = (0.26 + 0.24 * involvement) * outerAlpha * nodeW;
     ctx.strokeStyle = `rgba(${rgb},1)`;
     ctx.lineWidth = 1.1;
     ctx.stroke();

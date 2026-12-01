@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAttackLaneTracker } from './attackLanes.js';
+import { createAttackLaneTracker, selectBestLane } from './attackLanes.js';
 
 function laneState() {
   return {
@@ -107,4 +107,79 @@ test('lane output carries its team so old-team ghosts can be dimmed', () => {
   const lanes = tracker.updateLive(0.6, state);
   assert.equal(lanes.length, 4);
   assert.ok(lanes.every((l) => l.team === 1));
+});
+
+test('selectBestLane picks the highest eased score', () => {
+  const lanes = [
+    { index: 0, score: 0.2, alpha: 1, team: 0 },
+    { index: 1, score: 0.9, alpha: 1, team: 0 },
+    { index: 2, score: 0.5, alpha: 1, team: 0 },
+  ];
+  assert.equal(selectBestLane(lanes, 0).index, 1);
+  assert.equal(selectBestLane(lanes).index, 1);
+});
+
+test('selectBestLane ignores faded lanes and prefers the live team', () => {
+  const lanes = [
+    { index: 0, score: 0.95, alpha: 0, team: 0 },
+    { index: 1, score: 0.4, alpha: 1, team: 0 },
+    { index: 2, score: 0.9, alpha: 1, team: 1 },
+  ];
+  assert.equal(selectBestLane(lanes, 0).index, 1);
+  // Nobody from the live team tracked: fall back to the global best.
+  assert.equal(selectBestLane(lanes, 5).index, 2);
+  assert.equal(selectBestLane([]), null);
+  assert.equal(selectBestLane(null), null);
+});
+
+test('selectBestLane is stable on ties', () => {
+  const lanes = [
+    { index: 0, score: 0.7, alpha: 1, team: 0 },
+    { index: 1, score: 0.7, alpha: 1, team: 0 },
+  ];
+  assert.equal(selectBestLane(lanes, 0).index, 0);
+});
+
+test('best weights ease over on a lane change instead of jumping', () => {
+  const tracker = createAttackLaneTracker({ bestTau: 0.35 });
+  const state = (top) => ({
+    active: true,
+    team: 0,
+    lanes: [0, 1].map((index) => ({
+      index, y0: -34 + index * 34, y1: index * 34, centerY: -17 + index * 34,
+      x0: 0, x1: 52.5, score: index === top ? 0.9 : 0.2,
+      momentum: 0, option: 0.2, projected: false, carrierLane: false,
+    })),
+  });
+  let lanes = tracker.updateLive(0.1, state(0));
+  for (let i = 0; i < 30; i++) lanes = tracker.updateLive(0.1, state(0));
+  const settled = new Map(lanes.map((l) => [l.index, l.best]));
+  assert.ok(settled.get(0) > 0.95, `lane 0 owns the highlight, got ${settled.get(0)}`);
+  assert.ok(settled.get(1) < 0.05, `lane 1 stays dim, got ${settled.get(1)}`);
+  // Flip the scores: mid-handover both lanes are partially lit.
+  let mid = null;
+  for (let i = 0; i < 4; i++) mid = tracker.updateLive(0.1, state(1));
+  const midW = new Map(mid.map((l) => [l.index, l.best]));
+  assert.ok(midW.get(0) > 0.2 && midW.get(0) < 0.8, `old lane rolls down, got ${midW.get(0)}`);
+  assert.ok(midW.get(1) > 0.2 && midW.get(1) < 0.8, `new lane rolls out, got ${midW.get(1)}`);
+  for (let i = 0; i < 30; i++) lanes = tracker.updateLive(0.1, state(1));
+  const flipped = new Map(lanes.map((l) => [l.index, l.best]));
+  assert.ok(flipped.get(1) > 0.95);
+  assert.ok(flipped.get(0) < 0.05);
+});
+
+test('fading ghosts never win the best weight', () => {
+  const tracker = createAttackLaneTracker();
+  const lanes = (team, score) => [{
+    index: 0, y0: -34, y1: 0, centerY: -17, x0: 0, x1: 52.5, score,
+    momentum: 0, option: score, projected: false, carrierLane: false,
+  }];
+  for (let i = 0; i < 20; i++) tracker.updateLive(0.1, { active: true, team: 0, lanes: lanes(0, 0.9) });
+  // Turnover: only the new team's lane is fed; the old ghost must not win.
+  let out = null;
+  for (let i = 0; i < 10; i++) out = tracker.updateLive(0.1, { active: true, team: 1, lanes: lanes(1, 0.3) });
+  const ghost = out.find((l) => l.team === 0);
+  const live = out.find((l) => l.team === 1);
+  assert.ok(ghost && ghost.best < 0.5, `ghost stays dim, got ${ghost?.best}`);
+  assert.ok(live && live.best > 0.5, `live lane wins, got ${live?.best}`);
 });

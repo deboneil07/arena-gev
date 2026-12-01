@@ -33,13 +33,23 @@ slider, ±5 minute seek, and a path box to load any XML by path (or use the **Lo
 
 The viewer starts on the **Tactical** preset and overlays broadcast-style analysis: a light cumulative heatmap,
 ball-carrier highlight, an attacking triangle, four attacking channels that
-show where the ball can go, gold run landings, a role-shaped vision field
-(keepers see wide, strikers see tight), three unit passing webs (DEF teal,
-MID violet, ATT rose) with tiered strength and formation-aware regrouping,
-a translucent defensive hull when out of possession, a
-pressing trigger, and an offside line that appears only while it is informative
-(open play, an attacker near the line, and no parked back line). The overlays
-follow possession and fade during set pieces. Each analytical layer has a
+show where the ball can go, the two most impactful run channels (the best
+bright, the next clearly dimmer; disabled at the final-third edge and for
+runners already in the box), gold run landings, a role-shaped vision field
+(keepers see wide, strikers see tight), a team-colour passing spine ordered
+from own goal to the attacked goal — four players read a—b—c—d, not a clique,
+and only passes between consecutive players thicken a link — a translucent
+defensive hull when out
+of possession, a pressing trigger, an offside line that appears only
+while it is informative (open play, an attacker near the line, and no parked
+back line), a blue→pink time-to-intercept control surface rendered per pixel
+in WebGL (with a Canvas fallback) that fades up on midfield loose balls and
+high presses (with a **Hold field** pin for manual analysis), and convex-hull
+team shapes with live m² areas — defending block at full strength, possession
+ghosted — that pulse when a defensive block collapses. Goalkeepers are drawn as triangles instead of circles so they read
+at a glance; outfielders stay circular. Most overlays
+follow possession and fade during set pieces; the team-shape hulls keep both
+sides on screen. Each analytical layer has a
 toggle in the effects bar; **Shuffle effects** cycles one enabled layer at a
 time. Two presentation toggles sit beside them: **Ball trail** draws a long,
 tapered white streak behind a moving ball, and **Carrier grow** eases the
@@ -56,8 +66,8 @@ code. Vision cones have classic, soft-wedge,
 spotlight and outline skins; pass lanes have classic, dot-free, corridor-target
 and ghost-trail versions; run channels can be arrows, arrow-free lanes, landing
 blobs, trails or thin traces; heatmaps switch between raster and hex bins; the
-passing network switches between unit outlet wires and the dynamic DEF / MID /
-FWD bands chained end to end;
+passing network switches between the match-long spine and the current
+possession's spine, both drawn as one always-on depth-ordered chain;
 the possession ring has a blended comet gradient and a counter-spinning duo;
 the field has classic, broadcast and night palettes. Presets switch the whole
 layer stack between Broadcast, Tactical and Clean. The recommended default is the

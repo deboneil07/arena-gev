@@ -4,18 +4,17 @@
 // imported lazily the first time the theatre opens, so the live GEV page pays
 // nothing for the experiment unless the viewer asks for it.
 
-import { formatClock } from '../dribbles.js';
+import { formatClock } from '../matchIndex.js';
 import { createEffectController, EFFECTS } from '../effects.js';
 import { PRESETS } from '../presets.js';
 import { variantsOf, getVariant, setVariant } from '../variants.js';
 import { createMinimap } from '../minimap.js';
-import { createPlayerPanel } from '../playerPanel.js';
 
 const MAX_UI_CLIPS = 3;
 const DEFAULT_SPEED = 0.5;
 const THEATRE_FX_LAYERS = [
   'heatmap', 'network', 'offside', 'analysis',
-  'passingLanes', 'attackChannels', 'visionCone', 'dribbles',
+  'passingLanes', 'attackChannels', 'visionCone',
 ];
 const THEATRE_VARIANT_LAYERS = [
   ['heatmap', 'Heatmap'],
@@ -102,8 +101,6 @@ export function createReplay3D({ recorder = null, getIndex = null } = {}) {
     minimap: byId('r3d-minimap'),
     momentum: byId('r3d-momentum'),
     feed: byId('r3d-feed'),
-    panelOpen: byId('r3d-panel-open'),
-    playerPanel: byId('r3d-player-panel'),
     quality: byId('r3d-quality'),
   };
 
@@ -143,10 +140,9 @@ export function createReplay3D({ recorder = null, getIndex = null } = {}) {
   let scrubbing = false;
   let stalled = { id: 0, sim: null, since: 0 };
 
-  // ── 3D analysis UI: effects, presets, lab, minimap, panel ────
+  // ── 3D analysis UI: effects, presets, lab and minimap ────
   const fx = createEffectController();
   let minimap = null;
-  let panel = null;
   let fxQuality = 'high';
   try {
     fxQuality = (typeof localStorage !== 'undefined' && localStorage.getItem('gev.r3d.fx')) || 'high';
@@ -335,6 +331,7 @@ export function createReplay3D({ recorder = null, getIndex = null } = {}) {
     data.setPieces.length = 0;
     data.playerHeat = null;
     data.chosenPlayerShirt = null;
+    data.chosenPlayerLabel = null;
     const metaHeat = (theaterClip.meta && theaterClip.meta.heat) || null;
     data.heat.home = metaHeat && metaHeat.home ? metaHeat.home : null;
     data.heat.away = metaHeat && metaHeat.away ? metaHeat.away : null;
@@ -355,37 +352,6 @@ export function createReplay3D({ recorder = null, getIndex = null } = {}) {
       else if (e.ty === 49) data.recoveries[side].push(pt);
       else if (e.ty === 5 || e.ty === 6) data.setPieces.push({ ...pt, team: e.team });
     }
-  }
-
-  function ensurePanel() {
-    if (panel || !els.playerPanel) return panel;
-    panel = createPlayerPanel(els.playerPanel, {
-      onSeek: (secs) => {
-        if (!theaterClip) return;
-        seekTo(Number(secs) - theaterClip.startT);
-      },
-      status: () => {},
-    });
-    return panel;
-  }
-
-  let lastPanelIndex = null;
-  let lastPanelTeam = -1;
-
-  function syncPanelUi() {
-    const p = ensurePanel();
-    if (!p || !theaterClip) return;
-    const index = currentIndex();
-    const team = theaterClip.event.team === 1 ? 1 : 0;
-    // setIndex resets selection/filters/zone, so only call it when the
-    // underlying match or side actually changes. setNow is horizon-snapped
-    // and focus-safe, so it runs every tick.
-    if (index && (index !== lastPanelIndex || team !== lastPanelTeam)) {
-      lastPanelIndex = index;
-      lastPanelTeam = team;
-      p.setIndex(index, team);
-    }
-    p.setNow(theaterClip.startT + clipTime);
   }
 
   // ── Card ─────────────────────────────────────────────────────
@@ -531,8 +497,6 @@ export function createReplay3D({ recorder = null, getIndex = null } = {}) {
     stageFailed = false;
     lastClock = '';
     lastFeedKey = '';
-    lastPanelIndex = null;
-    lastPanelTeam = -1;
     els.theater.hidden = false;
     els.theater.setAttribute('aria-hidden', 'false');
     if (document.body && document.body.classList) document.body.classList.add('r3d-open');
@@ -561,7 +525,6 @@ export function createReplay3D({ recorder = null, getIndex = null } = {}) {
       showLoading(false);
       setControlsEnabled(true);
       applyClipUi(theaterClip);
-      syncPanelUi();
       setPlaying(true);
       showTitleCard();
       if (els.close && typeof els.close.focus === 'function') els.close.focus();
@@ -581,9 +544,6 @@ export function createReplay3D({ recorder = null, getIndex = null } = {}) {
     setPlaying(false);
     cancelLoop();
     hideTitleCard();
-    if (panel) {
-      try { panel.close(); } catch { /* ignore */ }
-    }
     els.theater.hidden = true;
     els.theater.setAttribute('aria-hidden', 'true');
     if (document.body && document.body.classList) document.body.classList.remove('r3d-open');
@@ -631,7 +591,6 @@ export function createReplay3D({ recorder = null, getIndex = null } = {}) {
     syncClockUi();
     syncFeedUi();
     syncReadoutUi(summary);
-    syncPanelUi();
     drawMomentumStrip();
     if (minimap) {
       try { minimap.update(now / 1000); } catch { /* best-effort */ }
@@ -646,7 +605,6 @@ export function createReplay3D({ recorder = null, getIndex = null } = {}) {
       syncClockUi();
       syncFeedUi();
       syncReadoutUi(summary);
-      syncPanelUi();
       drawMomentumStrip();
     } catch { /* the live loop reports the real failure */ }
   }
@@ -859,14 +817,6 @@ export function createReplay3D({ recorder = null, getIndex = null } = {}) {
       });
     }
   }
-  if (els.panelOpen) {
-    els.panelOpen.addEventListener('click', () => {
-      const p = ensurePanel();
-      if (!p) return;
-      syncPanelUi();
-      p.open('team', { team: theaterClip && theaterClip.event.team === 1 ? 1 : 0 });
-    });
-  }
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('keydown', (ev) => {
       if (!theaterOpen) return;
@@ -908,8 +858,6 @@ export function createReplay3D({ recorder = null, getIndex = null } = {}) {
     cardClip = null;
     theaterClip = null;
     clipTime = 0;
-    lastPanelIndex = null;
-    lastPanelTeam = -1;
     close();
     if (stage && typeof stage.clearClip === 'function') {
       try { stage.clearClip(); } catch { /* ignore */ }

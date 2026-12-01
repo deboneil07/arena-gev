@@ -16,13 +16,14 @@ test('variant catalog covers every analytical layer', () => {
 
 test('variantsOf returns the catalog or empty', () => {
   assert.equal(variantsOf('nope').length, 0);
-  assert.ok(variantsOf('passLanes').some((v) => v.id === 'pulse-free'));
+  assert.ok(variantsOf('passLanes').some((v) => v.id === 'ghost-trail'));
 });
 
 test('recommended defaults are the softer, labeled variants', () => {
   assert.equal(getVariant('visionCone'), 'soft-wedge');
   assert.equal(getVariant('passLanes'), 'corridor');
-  assert.equal(getVariant('runChannels'), 'lanes');
+  assert.equal(getVariant('runChannels'), 'arrows');
+  assert.equal(getVariant('ballTrail'), 'white');
   assert.equal(getVariant('network'), 'mesh');
   assert.equal(getVariant('heatmap'), 'raster');
   assert.equal(getVariant('analysis'), 'classic');

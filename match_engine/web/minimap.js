@@ -52,6 +52,7 @@ export function createMinimap(canvas, titleEl) {
     heat: { home: null, away: null },
     playerHeat: null,
     chosenPlayerShirt: null,
+    chosenPlayerLabel: null,
     shots: { home: [], away: [] },
     passes: { home: [], away: [] },
     attacks: { home: [], away: [] },
@@ -308,7 +309,9 @@ export function createMinimap(canvas, titleEl) {
           }
         }
       }
-      titleEl.textContent = shirt != null ? `#${shirt} heat` : 'player heat';
+      titleEl.textContent = data.chosenPlayerLabel
+        ? `${data.chosenPlayerLabel} heat`
+        : (shirt != null ? `#${shirt} heat` : 'player heat');
     }
 
     ctx.restore();

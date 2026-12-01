@@ -1,10 +1,10 @@
 // 3D analysis overlays projected onto the pitch.
 //
-// Reuses the exact 2D draw routines (overlays.js, heatmap, dribble layer) on a
+// Reuses the exact 2D draw routines (overlays.js, heatmap) on a
 // high-resolution ground canvas that is texture-mapped onto the pitch. Same
 // maths, same variants, same layer names as the live GEV — only the
-// presentation surface is 3D. Match-long context (heat, network, momentum,
-// dribbles) comes from the clip meta / analysis log at the event clock;
+// presentation surface is 3D. Match-long context (heat, network, momentum)
+// comes from the clip meta / analysis log at the event clock;
 // live geometry (lanes, channels, vision, offside, shape) is recomputed from
 // the sampled clip frames.
 
@@ -17,7 +17,6 @@ import {
   createNetworkFade, drawHeatmap, drawOffsideLine, drawAnalysis, drawAttackLanes,
   drawAttackChannels, drawPassingNetwork, drawVisionField, drawVisionCone,
 } from '../overlays.js';
-import { drawDribbleLayer } from '../dribbleOverlay.js';
 import { createPassingNetwork, createMomentumTracker, rowValue } from '../graphs.js';
 import { getVariant } from '../variants.js';
 import { STRIDE } from './clipStore.js';
@@ -93,8 +92,6 @@ export function createAnalysis3D() {
   let netSnap = null;
   let netLive = new Map();
   const netFade = createNetworkFade();
-  let dribbleStats = null;
-  let dribbleTeam = 0;
   let momentum = { home: [], away: [] };
   let eventT = 0;
   let displayTeam = 0;
@@ -226,7 +223,6 @@ export function createAnalysis3D() {
     netFade.reset();
     netMode = '';
     netLive = new Map();
-    dribbleStats = null;
     momentum = { home: [], away: [] };
     prevPos = null;
     prevVel = null;
@@ -238,7 +234,6 @@ export function createAnalysis3D() {
     roles = Array.isArray(meta.roles) ? meta.roles.slice() : [];
     eventT = Number.isFinite(clip.event?.t) ? clip.event.t : 0;
     displayTeam = clip.event && (clip.event.team === 0 || clip.event.team === 1) ? clip.event.team : 0;
-    dribbleTeam = displayTeam;
     dir = displayTeam === 0 ? 1 : -1;
     varsityIndex = meta.index || null;
     if (meta.heat) {
@@ -254,11 +249,6 @@ export function createAnalysis3D() {
       netMode = getVariant('network') === 'mesh' ? 'mesh' : 'outlet';
       netSnap = built.snap;
       momentum = buildMomentum(varsityIndex, eventT);
-      try {
-        dribbleStats = varsityIndex.teamStats
-          ? varsityIndex.teamStats(displayTeam, { period: 'all', state: 'all', until: eventT })
-          : null;
-      } catch { dribbleStats = null; }
     }
     ctx.clearRect(0, 0, GROUND_W, GROUND_H);
     texture.needsUpdate = true;
@@ -300,11 +290,6 @@ export function createAnalysis3D() {
           drawHeatmap(ctx, rect, h, displayTeam, 1, getVariant('heatmap'));
         } catch (err) { noteError('heatmap', err); }
       }
-    }
-    if (vis('dribbles') && dribbleStats) {
-      try {
-        drawDribbleLayer(ctx, groundToScreen, dribbleStats, dribbleTeam, { alpha: 0.55 });
-      } catch (err) { noteError('dribbles', err); }
     }
     if (vis('network') && netSnap) {
       try {
@@ -399,7 +384,6 @@ export function createAnalysis3D() {
     groundToScreen,
     get clip() { return clipRef; },
     get momentum() { return momentum; },
-    get dribbleTeam() { return dribbleTeam; },
     get displayTeam() { return displayTeam; },
     get index() { return varsityIndex; },
     get lastError() { return lastError; },

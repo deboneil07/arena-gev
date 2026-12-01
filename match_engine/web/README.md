@@ -9,7 +9,7 @@ web/
 ├── app.js             # fixed-step loop + Canvas drawing (Float32Array view)
 ├── analysis.js        # pure tactical geometry (roles, shape units, triangles)
 ├── analysis.test.mjs  # Node unit tests for the geometry maths
-├── attackLanes.js     # live four-channel tracker (grow, score easing, pass pulse)
+├── attackLanes.js     # live four-channel tracker (grow, score easing, best-lane pick + handover)
 ├── attackLanes.test.mjs
 ├── attackChannels.js  # live run-channel tracker (grow, fade, landing glow)
 ├── attackChannels.test.mjs
@@ -19,6 +19,8 @@ web/
 ├── overlays.test.mjs  # headless Canvas-harness tests for the draw routines
 ├── graphs.js          # momentum strip + passing network accumulators
 ├── graphs.test.mjs
+├── networkPhase.js    # passing-network phase sequencer (DEF → MID → FWD → all)
+├── networkPhase.test.mjs
 ├── ballMotion.js      # ball trail + carrier emphasis + possession ring
 ├── ballMotion.test.mjs
 ├── effects.js         # layer toggles + shuffle state
@@ -29,14 +31,13 @@ web/
 ├── variants.test.mjs
 ├── fieldThemes.js     # pitch palettes for the field variants
 ├── fieldThemes.test.mjs
-├── dribbles.js        # pure dribble analysis (zones, stats, live window, insights)
-├── dribbles.test.mjs
-├── dribbleOverlay.js  # Canvas drawing for the 12-zone dribble heat layer
-├── dribbleOverlay.test.mjs
-├── playerPanel.js     # slide-in analysis panel (team lens + per-player lens)
-├── playerPanel.test.mjs
+├── matchIndex.js      # shared match event + roster index (hover names, 3D feed)
+├── matchIndex.test.mjs
+├── dribbleZone.js     # live dribble-gap triangle (geometry + tracker)
+├── dribbleZone.test.mjs
 ├── intercept.js       # time-to-intercept control grid + loose-ball/press trigger
 ├── intercept.test.mjs
+├── interceptGL.js     # full-resolution WebGL surface (Canvas fallback in overlays.js)
 ├── teamShape.js       # convex hull, area and defensive-shrink pulse
 ├── teamShape.test.mjs
 ├── transitions.js     # renderer-only substitution choreography
@@ -184,10 +185,10 @@ the overlay, and `Escape` returns to it.
   waved, then lowered periodically) — plus tifo, flags and confetti, all
   driven by one energy scalar.
 - **Analysis in 3D** — the theatre projects the same analytical stack onto
-  the pitch: heatmap (match-so-far snapshot), passing network (unit outlet /
-  unit webs from the analysis log), offside line (informative-only rule), carrier &
-  shape, pass lanes, run channels, role-shaped vision cone/field and dribble
-  zones, drawn by the same 2D routines onto a ground canvas with the same
+  the pitch: heatmap (match-so-far snapshot), passing network (the same
+  match / possession spine from the analysis log), offside line (informative-only rule), carrier &
+  shape, pass lanes, run channels and the role-shaped vision cone/field,
+  drawn by the same 2D routines onto a ground canvas with the same
   variants. Side panel: layer toggles with shift-click solo, shuffle, the
   Broadcast/Tactical/Clean/All presets, a layer-style lab, readout, live
   minimap, momentum strip, event feed and the full team/player analysis
@@ -227,77 +228,119 @@ visible together because the layer compares the two blocks. Every analytical
 layer is on by default and can be switched off independently from the effects
 bar above the pitch.
 
+Player markers keep the two-team read at a glance: outfielders are circles,
+goalkeepers are upward triangles in the same team colour, and the shape
+follows the keeper through the carrier state and frozen-frame ghosts.
+
 - **Shape (triangle)** — three unit segments traced through the current
   defenders, midfielders and forwards (the GK is excluded), plus a translucent
   triangle joining the three unit centroids. DEF / MID / ATT are colour-coded
   and labelled at the end of each segment. A unit with one player shows a dot
   instead of a line; the triangle only appears when all three units exist.
-- **Intercept field** — a time-to-intercept control surface computed per 2 m
-  pitch cell from the ball's position and velocity plus every outfielder's
-  position and current velocity vector. For each cell the model compares the
-  ball's rolling arrival time (with friction and a lateral smear) against each
-  team's quickest stop-to-stop arrival; the team that wins the race tints the
-  cell, and the two shares blend blue→pink across contested space. The shaded
-  surface is a smoothed 53×34 raster, so the colour transition is a real
-  gradient rather than hard team boundaries. Intensity rises where the ball
-  will arrive soon and one side wins clearly. The layer idles at a quiet 34 %
-  wash whenever its toggle is on; it fades to full automatically for a loose
-  ball in midfield (nobody within 1.6 m, ball 0.8–12 m/s) or when a side
-  without possession pushes at least three outfielders into an 18 m ring
-  around a ball already in their attacking half. The quickest two interceptors
-  per team get their arrival time tagged on the pitch. **Hold field** beside
-  the toggle pins the surface at full strength for manual heavy analysis.
+- **Intercept field** — a time-to-intercept control surface computed from the
+  ball's position and velocity plus every outfielder's position and current
+  velocity vector. When WebGL is available the CPU scores only the trigger,
+  team times and arrival tags (a `grid: false` frame, ~0.02 ms), and a
+  fragment shader (`interceptGL.js`) evaluates the same arrival model per
+  pixel at half pitch size, upscaled smoothly into a liquid blue/pink cloud.
+  The shader compares the ball's rolling arrival time — continuous across
+  the pitch, with friction, a lateral smear and pseudo-pace past the stop
+  point or behind the ball — against each team's quickest stop-to-stop
+  arrival; the team that wins the race tints the pixel and the two shares
+  blend blue→pink across contested space. Intensity rises where the ball
+  will arrive soon and one side wins clearly; there are no contour lines on
+  the WebGL path. Browsers without WebGL keep the Canvas fallback: a 1.25 m
+  (84×55) raster plus a smoothed control contour.
+  The layer idles at a quiet 34 % wash whenever its toggle is on; it fades to
+  full automatically for a loose ball in midfield (nobody within 1.6 m, ball
+  0.8–12 m/s) or when a side without possession pushes at least three
+  outfielders into an 18 m ring around a ball already in their attacking half.
+  The quickest two interceptors per team get their arrival time tagged on the
+  pitch. **Hold field** beside the toggle pins the surface at full strength
+  for manual heavy analysis.
 - **Team shape** — the convex hull of each side's ten outfield players (GK
-  excluded), drawn for both teams at once: home in blue, away in pink. Fill
-  and outline are gradients in the team ramp, and the polygon's rule-of-shape
-  area is printed at its centroid in square metres. An area baseline is kept
-  over a 2.5 s window; while that team is defending, a 14 % loss inside the
-  window (minimum 60 m² baseline) triggers a 2.3 Hz pulse: a wider, brighter
-  outline with a soft white core, decaying over roughly a second with a short
-  cooldown so a sustained collapse reads as one transition. The layer compares
-  the two shapes, so unlike the possession-following overlays it never
-  crossfades away.
-- **Passing network** — three dynamic bands in the possession
-  team's colours: defenders in teal, midfielders in violet, attackers in
-  rose (the keeper is excluded). A band follows live shape, not just the
-  teamsheet: a midfielder who pushes beyond the forward line joins the
-  attack band and chains with the strikers, and dropping deep returns him
-  to the midfield — and eventually the defence — band, with hysteresis so
-  shirts never flap between bands. Each band is chained end to end across
-  the pitch width for the smallest total length, so lines never wrap around
-  bodies. Pairs with real pass history always draw their own wire and step
-  up a per-unit pass ladder (DEF 1/4/10/22, MID 1/3/8/18, ATT 1/2/5/12)
-  as they keep combining. The **Unit outlet** variant in the lab keeps one
-  wire per player to his most-used same-band teammate in the current
-  possession; the window clears on a turnover. Link weight decays with a
-  three-minute time constant: a pair that stops combining thins back toward
-  the baseline, while a fresh pass refreshes the timestamp and thickens it
-  again. Formation changes regroup the bands live: new band links fade in,
-  removed ones fade out, and surviving wires ease toward their new tier.
+  excluded). The layer is contextual: the **defending** block is drawn at full
+  gradient strength with its m² area label, while the side in possession is a
+  32 % ghost so the two blocks can still be related; without possession
+  (loose ball) both sit at 55 %. This keeps the compactness read on the team
+  that matters and lets a quick counter work naturally — the side being
+  countered is the defending hull, already primary. Fill and outline are
+  gradients in the team ramp, and the polygon's rule-of-shape area is printed
+  at its centroid in square metres. An area baseline is kept over a 2.5 s
+  window; while that team is defending, a 14 % loss inside the window (minimum
+  60 m² baseline) triggers a 2.3 Hz pulse: a wider, brighter outline with a
+  soft white core, decaying over roughly a second with a short cooldown so a
+  sustained collapse reads as one transition. The layer compares the two
+  shapes, so unlike the possession-following overlays it never crossfades
+  away.
+- **Passing network** — one pass spine in the possession team's colour
+  (home blue, away pink; the keeper is excluded). The outfield players are
+  ordered by live attacking depth — 2 m buckets keep a back line together —
+  and only consecutive players are connected, so four players read a—b—c—d
+  rather than a fully connected clique. Dynamic bands still follow live shape,
+  not just the teamsheet: a midfielder who pushes beyond the forward line
+  joins the attack band, and dropping deep returns him to the midfield — and
+  eventually the defence — band, with hysteresis so shirts never flap. The
+  phase loop spotlights the spine from the back: DEF, then MID, then FWD
+  (wingers included), then the whole team; a cross-band connector follows its
+  deeper endpoint's unit so the chain lights from the back line forward. Only
+  passes between the two consecutive players thicken and brighten that link;
+  a ball between non-adjacent players leaves it exactly as it was. Links step
+  up a per-unit pass ladder (DEF 1/4/10/22, MID 1/3/8/18, ATT 1/2/5/12) as
+  the pair keeps combining. The **Match spine** variant in the lab weighs the
+  spine with match-long counts; **Possession spine** weighs the same chain
+  from the current possession only and clears the window on a turnover. Link
+  weight decays with a three-minute time constant: a pair that stops
+  combining thins back toward the baseline, while a fresh pass refreshes the
+  timestamp and thickens it again. Formation changes reorder the spine live:
+  new links fade in, links cut by a reorder fade out, and surviving links
+  ease toward their new tier.
 - **Live heatmap** — a cumulative density map of the followed team's
   positions from load/seek onward, sampled every 0.25 s of match time. Home
   uses a warm ramp, away a cool ramp; the soft wash is confined to the pitch
   and resets on load, restart and seek so it always describes the current
-  position.
+  position. The **Player** picker beside the Heatmap toggle (or clicking a
+  body on the pitch) isolates one player's map instead; click him again or
+  pick Team heat to return to the team wash. The minimap's player-heat card
+  follows the same focused player.
 - **Momentum strip** — sidebar canvas: cumulative model-estimate threat per
   team with goal/shot/card ticks.
 - **Pass lanes** — four 17 m horizontal channels on the opposition half,
-  drawn only for the team in possession once the carrier is past halfway. The
-  lane the carrier's velocity and acceleration project into burns brightest;
-  the other lanes brighten by the best viable pass into them, and the carrier's
-  current lane keeps a baseline. Lanes grow from halfway and **hold for 2.4 s
-  (adjustable with the Lane memory slider)** after possession changes, then
-  fade as ghosts, so a pass or turnover reads as a handover rather than a
-  vanish. The default **Corridor** variant marks the best receiving shirt and
-  its completion probability at the end of each lane; hovering that chip previews the receiver and click
-  opens the receiver's player analysis; the chip follows the live player. **Classic** keeps the original travelling
-  pass pulse.
+  drawn only for the team in possession once the carrier is past halfway. Only
+  the single best-conversion lane burns bright — glowing centre line, glowing
+  outline and area wash, all in the team's colour; the score fuses carrier
+  momentum with the best viable pass into the band (defender corridor
+  clearance, receiver control, xT gain, pressure), so the max is the most
+  dangerous lane. The other bands stay tracked but dim to barely visible. When
+  the best lane changes, the highlight rolls over — the old lane's glow rolls
+  down while the new lane's rolls out — instead of jumping. Lanes grow from
+  halfway and **hold for 2.4 s (adjustable with the Lane memory slider)** after
+  possession changes, then fade as ghosts, so a pass or turnover reads as a
+  handover rather than a vanish. The default **Corridor** variant marks the best
+  receiving shirt and its completion probability at the end of the best lane;
+  hovering that chip previews the receiver and click opens the receiver's player
+  analysis; the chip follows the live player. No travelling dots or beads:
+  the lane itself carries the probability.
 - **Run channels** — live 6–12 m forward runs the attackers should make
-  during a progression, scored by xT gain and the time gained on the nearest
-  defender. The default **Lanes** variant draws a wide arrow-free corridor with
-  a calm centreline; other variants keep the legacy arrows, landing blobs,
-  player trails or a thin trace. The landing zone still tints gold when the
-  endpoint reaches the attacking half.
+  during a progression. Each candidate is scored from the situation, not just
+  distance: xT gain, the time gained on the nearest defender, the gap between
+  the nearest defenders at the landing point, the approach angle to goal and
+  the clearance of the service lane, with formation congestion and counter
+  context folded in. Only the **most** and **next-most** impactful run are
+  shown — the best burns bright, the second is clearly dimmer — so the eye
+  reads a priority, not a swarm. The effect is disabled at the final-third
+  edge (ball past 35 m attacking depth); runners already inside the penalty
+  box get no channel because there is no run left to draw. A runner at the box
+  edge either targets a real gap (a landing gap of 5 m or more) or bends his
+  route to find one, and a blocked gap is scored down rather than drawn
+  through a defender. The default **Team arrows** variant also restores the
+  original bright landing lane for each of the two runs — the full horizontal
+  attacking channel with the same glowing outline + area wash as the best pass
+  lane. The best run's lane burns at full strength; the second run's lane is
+  clearly dimmer. The selector still disables the layer at the final-third
+  edge and excludes runners already in the box. Other variants keep the
+  legacy arrows, arrow-free lanes, landing blobs, player trails or a thin
+  trace.
 - **Vision** — two layers for the carrier, both sized by **role**, not by a
   random draw. The near layer is the familiar cone and blind circle
   (GK 26 m / 80°, DEF 24 m / 70°, MID 22 m / 62°, FWD 20 m / 54°). The long
@@ -318,42 +361,53 @@ bar above the pitch.
 - **Scripted sequences** — goal mob, save puff, woodwork ping, card/penalty
   banners; all renderer ghosts, all seek-safe.
 
-The passing network is anchored to the live player positions and shows while
-the followed team still has the ball, after at least three consecutive passes.
-A sustained interception clears the retained sequence immediately (the layer
-hides as soon as possession is lost). The default **Unit webs** mode keeps
-three match-long cumulative webs — DEF, MID and FWD — instead of one team
-web: every intra-unit pair is a link, zero-pass pairs are a faint thread,
-and a pair steps up its unit's pass ladder only as those two players keep
-exchanging the ball (absolute pass count, not relative to the strongest
-link). **Unit outlet** describes only the current possession instead: each
-player keeps one wire to his most-used same-unit teammate, and the window
-empties on a turnover.
+The passing network is anchored to the live player positions and starts for the
+team in possession on the first frame of the turnover. It never waits for a
+pass: the outfield players are ordered by live attacking depth and the whole
+spine is on screen from that first frame. Consecutive players are linked even
+before they combine; the link thickens and brightens only when those two exact
+players pass to each other. A DEF → MID connector exists because the chain
+crosses the line, but a ball between two non-adjacent players creates nothing
+and leaves every link exactly as it was. The phase loop spotlights the spine's
+DEF links, then MID, then FWD, then the whole chain, and keeps looping until
+possession is lost. A sustained interception clears the retained sequence
+immediately (the layer hides as soon as possession is lost). The default
+**Match spine** mode weighs the links with match-long cumulative pass counts
+(absolute count steps the per-unit ladder, not a relative ranking).
+**Possession spine** keeps the same chain but weighs it from the current
+possession only, and the window empties on a turnover.
 
 The offside line is a reference, not a fixture: it is shown only while it says
 something. It hides when the back line is camped within 15 m of the goal it
 defends (the line sits on the box, with no space behind it), when the line
 merely repeats the ball position (the ball is beyond the second-last defender),
 and when no attacker is within 18 m of it. Set pieces hide it too, and a 0.5 s
-dwell keeps a drifting line from strobing.
+dwell keeps a drifting line from strobing. On appear it unfolds from the
+centre spot — expanding vertically in both directions while racing from the
+centre line to the back line in well under a second — then tracks live. On
+hide it folds back to a point wherever it stands while fading out.
 
 ### Effect toggles & shuffle
 
 The effects bar above the pitch controls each analytical layer independently:
 **Heatmap**, **Passing network**, **Offside line**, **Carrier & shape** (carrier
-ring, threat label, press ring and defensive hull), **Pass lanes**, **Run
-channels**, **Vision cone** and **Dribbles**. The app starts on the
-**Tactical** preset (all spatial layers except dribble zones); **All** turns
-every layer on.
+ring, threat label, press ring and defensive hull), **Intercept field**,
+**Team shape**, **Pass lanes**, **Run channels**, **Vision cone** and
+**Dribble zone**. The app starts on the **Tactical** preset; **All** turns
+every layer on. **Hold field** is not a layer of its own: it pins the
+intercept surface at full strength while its layer toggle is on.
 
 Two **Motion** toggles sit at the end of the same bar and are independent of
 the analysis stack:
 
 - **Ball trail** — a short white streak behind a moving ball (roughly 0.4 s of
   travel). It is tapered from a transparent tail to a soft white head, drawn as
-  midpoint quadratics through the real trajectory, and suppressed below
-  walking pace and while paused. A teleport (kickoff re-spot, seek) starts a
-  fresh history instead of drawing a phantom line across the pitch.
+  midpoint quadratics through the real trajectory, with both ramps easing out
+  of zero so the tail melts away instead of ending in a blunt dot; suppressed
+  below walking pace and while paused. A teleport (kickoff re-spot, seek)
+  starts a fresh history instead of drawing a phantom line across the pitch.
+  The lab offers a team-colour variant (blue/pink by the carrier's team);
+  white stays the default.
 - **Carrier grow** — the marker of the player at the ball eases from 5 px to
   9 px radius and the previous carrier eases back. The change follows the ball
   itself, so it works for either team and hands over on a turnover. A white/pink
@@ -376,8 +430,8 @@ decay constant; shorter values thin old links faster.
 
 The **Presets** control switches coherent layer sets: **Broadcast** (heatmap,
 carrier shape, offside), **Tactical** (the full spatial stack), **Clean** (no
-overlays) and **All**. The passing network's unit-outlet/unit-webs choice now lives in
-the Variant lab rather than a separate button. Hiding a layer only skips its draw call: the samplers and trackers
+overlays) and **All**. The passing network's Match spine / Possession spine
+choice now lives in the Variant lab rather than a separate button. Hiding a layer only skips its draw call: the samplers and trackers
 keep running, so switching it back on resumes the live state instead of
 resetting it. Toggle choices persist across seeks, restarts and match loads.
 
@@ -393,15 +447,17 @@ every shuffle frame.
 
 The **Lab** button (or `?lab=1` in the URL) opens the Variant lab. The lab swaps renderings without touching
 the analysis maths. Vision cone has classic, soft-wedge, spotlight and outline
-skins. Pass lanes has classic, dot-free, corridor-target and ghost-trail
+skins. Pass lanes has classic, corridor-target and ghost-trail
 versions; Corridor draws the receiving shirt and completion probability at the
-lane end. Run channels has arrows, arrow-free lanes, landing blobs, player
-trails and a thin trace. Heatmap has raster and hex-bin outputs; field has
-classic, broadcast and night palettes; analysis has a minimal carrier-and-hull
-mode; the possession ring can be the blended **Comet gradient** (default) or the
-counter-spinning **Duo** arcs. The recommended defaults are soft-wedge, corridor,
-lanes and comet. Selections are stored in `localStorage`, and **Reset to
-recommended** restores them.
+best lane end. Run channels has team arrows (default), legacy arrows,
+arrow-free lanes, landing blobs, player trails and a thin trace. Ball trail
+has white (default) and team-colour variants. Heatmap has raster and hex-bin
+outputs; field has classic, broadcast and night palettes; analysis has a
+minimal carrier-and-hull mode; the possession ring can be the blended **Comet
+gradient** (default) or the counter-spinning **Duo** arcs. The recommended
+defaults are soft-wedge, corridor, team arrows, white trail and comet.
+Selections are stored in `localStorage`, and **Reset to recommended** restores
+them.
 
 Set-piece robustness: a corner holds the ball at the flag while the box fills.
 If the feed includes a delivery pass, that cross is used; if the synthetic feed
@@ -417,82 +473,38 @@ plus the 3D clip store are DOM-free and covered by Node tests:
 node --test web/*.test.mjs web/replay3d/*.test.mjs
 ```
 
-## Dribble analysis
+## Dribble zone
 
-The **Dribbles** effect draws a take-on/carry layer over the pitch, and clicking
-into it opens a slide-in analysis panel. Everything is derived once per match
-from `engine.get_analysis_json()` (a schema-v1 log of every event plus both
-rosters). The index itself is static and seek-safe; what it *shows* is
-time-aware, so the analysis grows live as the match plays.
+The **Dribble zone** effect draws one live triangle: the ball carrier plus the
+two opposition players either side of the largest gap ahead of him. It shows
+only on the attacking half — the carrier must be past halfway for the zone to
+exist — and only for the team in possession. Geometry (`dribbleZone.js`) picks
+the widest pair among nearby opponents ahead of the carrier or closing him
+down, and requires a minimum gap and area so slivers never draw. Vertices snap
+straight to the live bodies every frame; only the defender pair is held back
+until a challenger opens a clearly wider gap, so the triangle never flaps.
+When the zone stops qualifying — the ball is lost, or the carrier retreats
+into his own half — the held three players stay tracked while the triangle
+dims out, and a turnover fades the old triangle in its old team colour before
+the new attacker is adopted. The draw originates at the carrier: the area wash
+starts at his vertex and dissolves toward the defender line, and his vertex
+marker is larger than the two defender markers. Every vertex keeps its own
+team's primary colour — the dribbler in his blue/pink, each defender in theirs
+— and the dashed carrier-to-defender edges blend between the two endpoint
+colours. The three player markers themselves also leave the default grey for
+their team primary while the triangle is live, with a soft outer ring, so the
+zone's cast reads instantly. The boundary is deliberately quiet — low-opacity
+glow and core, no shadow bloom — so the zone reads as context rather than a
+pitch marking.
 
-Any match file dropped into `match_engine/data/` is picked up by
-`examples/gen_manifest.rs` and works with the same pipeline — there are no
-match-specific constants. Feeds that contain no take-on/carry events (the
-synthetic Arsenal and Man City fixtures are examples) get an honest empty
-state instead of invented numbers.
-
-### Live window
-
-- **So far** is the default: zones, markers and every panel stat count only
-  what has happened up to the sim clock. Kick-off starts blank and the view
-  fills in as the match plays; seeking moves the window with the clock.
-- **Whole match** flips the same views to the finished match. The toggle sits
-  at the top of the panel (above its filters) and under the pitch beside the
-  zone opacity — one state, two places to reach it. The pitch-side twin hides
-  while the panel is open, since the panel carries its own copy.
-- The model snaps a horizon to the moments stats can change (a dribble starts,
-  or its 8 s post-dribble outcome window closes), so live rendering is cheap
-  and never leaks the future: a shot that happens after the current clock is
-  not counted yet, and only goals up to a dribble's own clock decide the
-  game-state filter.
-- Names come from the event rows; roster players the feed never names (bench
-  players in Opta F24 often arrive anonymous) are labelled by shirt — `#49`
-  in the squad, `Player 49` in headers and exports — never by the raw feed id.
-
-### Pitch layer
-
-- The pitch is divided into **12 zones** (4 rows × 3 columns) defined in the
-  **attacker's own frame**: home attacks +x, away's view is mirrored on both
-  axes, so zone 1 is always "own third, defender's left". Zone ids 1–12 run
-  row-major and are printed in the corner of every cell.
-- Each used zone is washed with a heat colour scaled to its attempt volume and
-  tinted by success rate; empty zones stay unwashed. The **Zones** slider in
-  the view controls sets the layer opacity (default 55 %).
-- Attempt markers sit at the dribble's start: **✓** green = won take-on
-  (arrow to where the ball was carried/received within 5 s), **✗** red = lost
-  take-on, **○** blue = progressive carry. Sequence numbers appear while the
-  team has 20 attempts or fewer.
-- Clicking a zone selects it: the zone is outlined on the pitch, a clearable
-  chip appears in the panel, the zone table and zone-map ring highlight that
-  row, and the timeline dims attempts from other zones (its click-to-seek
-  then only lands on this zone's attempts). Zone ids live in the attacker's
-  frame, so a selection follows the team lens through possession flips.
-  Hovering pre-highlights the cell.
-
-### Analysis panel
-
-Open it from a zone click, from a player's context menu (**Open player
-analysis**), or from **Show team dribble zones**; `Escape` closes it. The team
-lens follows the pitch's followed side (and flips with it live) unless the
-per-player lens is open.
-
-- **Filters** — half (1st/2nd/both), game state (ahead/level/behind) and a
-  player picker apply to every stat in the view, on top of the time window.
-- **Team lens** — attempt/success/shot-after totals, the busiest-zone table
-  (click a row to select that zone), the ✓/✗/○ effectiveness scale, rule-based
-  insights and the squad list (click a player to switch lenses). A feed with no
-  dribble events shows a single explanatory note instead of empty charts.
-- **Live vision** — while this player is on the ball, the panel shows their
-  current field-of-view coverage, visible/blind teammate counts and best pass
-  option. The block updates live without rebuilding the rest of the panel.
-- **Player lens** — four percentile metrics vs team-mates with ≥2 dribbles
-  (attempts, success rate, gain, shot-after rate) with star ratings; a
-  **per-zone circle map** where circle *size* = attempts, *fill* = success
-  rate and *ring* = confidence (few attempts → fainter ring); a thirds split;
-  and a **minute strip** of every attempt across the 90 minutes. Clicking the
-  strip seeks the sim to that attempt (read-only scrubber — it jumps, it does
-  not scrub). The view's **Export** button downloads the current view,
-  filters, time window and every attempt as JSON.
+Hover labels and the 3D theatre's feed read player names and events from
+`matchIndex.js`, built once per match from `engine.get_analysis_json()`
+(a schema-v1 log of every event plus both rosters). Any match file dropped
+into `match_engine/data/` is picked up by `examples/gen_manifest.rs` and works
+with the same pipeline — there are no match-specific constants. Names come
+from the event rows; roster players the feed never names (bench players in
+Opta F24 often arrive anonymous) are labelled by shirt — never by the raw
+feed id.
 
 ### View controls
 
@@ -500,14 +512,11 @@ per-player lens is open.
 **Reset view**. The transform is a single canvas matrix — identity at rest,
 so hit tests and export coordinates stay honest. Plain wheel still scrolls
 the page; touch keeps vertical page scrolling (`touch-action: pan-y`).
+Seeking while paused updates the HUD clock and score immediately rather than
+waiting for playback to resume.
 
-The **So far / Whole match** toggle under the pitch mirrors the panel's stats
-window; it hides while the panel is open (the panel carries the same control).
-**Zones** sets the dribble-layer opacity. Seeking while paused updates the HUD
-clock and score immediately rather than waiting for playback to resume.
-
-`window.__gev` exposes read-only handles (`engine`, `players`, `panel`,
-`index`, `view`, `toScreen`, `seekTo`) for console debugging and automated
+`window.__gev` exposes read-only handles (`engine`, `players`, `index`,
+`view`, `toScreen`, `seekTo`) for console debugging and automated
 checks.
 
 ## Off-ball movement, phases & substitutions

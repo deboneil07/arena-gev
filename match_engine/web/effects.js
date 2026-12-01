@@ -16,7 +16,7 @@ export const EFFECTS = Object.freeze([
   Object.freeze({ key: 'passingLanes', label: 'Pass lanes' }),
   Object.freeze({ key: 'attackChannels', label: 'Run channels' }),
   Object.freeze({ key: 'visionCone', label: 'Vision cone' }),
-  Object.freeze({ key: 'dribbles', label: 'Dribble zones' }),
+  Object.freeze({ key: 'dribbles', label: 'Dribble zone' }),
   // Presentation layers polish the ball and the body in possession. They are
   // toggles like every other effect, but `shuffle: false` keeps them out of
   // the one-at-a-time rotation: a rotation frame with no analysis layer at
